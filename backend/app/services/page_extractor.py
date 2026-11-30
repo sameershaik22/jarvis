@@ -331,7 +331,7 @@ def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
                 walk(data)
 
     if results:
-        return results[:15]
+        return results[:20]
 
     soup = BeautifulSoup(html, "lxml")
 
@@ -399,7 +399,7 @@ def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
                     "channel_url": channel_url,
                 }
             )
-            if len(results) >= 12:
+            if len(results) >= 20:
                 break
         if results:
             return results
@@ -432,12 +432,12 @@ def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
                 "channel_url": channel_url,
             }
         )
-        if len(results) >= 12:
+        if len(results) >= 20:
             break
     return results
 
 
-async def search_youtube_http(query: str, max_results: int = 12) -> list[dict[str, Any]]:
+async def search_youtube_http(query: str, max_results: int = 16) -> list[dict[str, Any]]:
     """Fast, low-memory direct YouTube search via HTTP without headless Chromium.
 
     Extracts genuine YouTube video and channel cards directly from YouTube initial data.

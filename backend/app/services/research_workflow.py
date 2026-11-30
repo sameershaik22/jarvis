@@ -70,26 +70,37 @@ class LiveEventBus:
 
 
 def generate_search_keyword_variations(primary_keyword: str) -> list[str]:
-    """Generate dynamic contextual search queries based on the user's chosen topic or niche."""
+    """Generate dynamic contextual search queries based on the user's chosen topic or niche, avoiding specific brand name repetition."""
+    import re
     kw = (primary_keyword or "Real Estate Podcast").strip()
     results = [kw]
 
+    # Clean common typos like 'poadcast' -> 'podcast'
+    kw_norm = re.sub(r"\bpoadcasts?\b", "podcast", kw, flags=re.IGNORECASE)
+    if kw_norm != kw and kw_norm not in results:
+        results.append(kw_norm)
+
     # Split composite keywords ('X and Y')
-    parts = [p.strip() for p in kw.split(" and ") if p.strip()]
+    parts = [p.strip() for p in kw_norm.split(" and ") if p.strip()]
     for p in parts:
         if p not in results:
             results.append(p)
 
-    is_real_estate = any(w in kw.lower() for w in ("real estate", "property", "multifamily", "commercial real estate", "cre"))
+    # Check for geographic or regional qualifier (e.g. 'in US', 'in USA', 'US based', 'UK')
+    geo_match = re.search(r"\b(in\s+us|in\s+usa|us\s+based|in\s+uk|in\s+canada|in\s+india|in\s+europe)\b", kw_norm, flags=re.IGNORECASE)
+    geo_suffix = f" {geo_match.group(0)}" if geo_match else ""
+
+    is_real_estate = any(w in kw_norm.lower() for w in ("real estate", "property", "multifamily", "commercial real estate", "cre", "realtor"))
     if is_real_estate:
         re_defaults = [
-            "Commercial Real Estate Podcast",
-            "Multifamily Real Estate Podcast",
-            "Real Estate Investing Show",
-            "Real Estate Host Interview",
-            "Property Investment Podcast",
-            "Real Estate Syndication Show",
-            "Real Estate Development Podcast",
+            f"Commercial Real Estate Podcast{geo_suffix}",
+            f"Multifamily Real Estate Investing Podcast{geo_suffix}",
+            f"Residential Real Estate Podcast{geo_suffix}",
+            f"Real Estate Host Interview{geo_suffix}",
+            f"PropTech and Real Estate Innovation Podcast{geo_suffix}",
+            f"Real Estate Broker and Agent Podcast{geo_suffix}",
+            f"Real Estate Development Podcast{geo_suffix}",
+            f"Real Estate Capital and Financing Show{geo_suffix}",
         ]
         for r in re_defaults:
             if r not in results:
@@ -97,22 +108,22 @@ def generate_search_keyword_variations(primary_keyword: str) -> list[str]:
     else:
         # Build contextual variations based on the user's specific topics/roles
         for p in parts:
-            clean = p.replace(" Podcasts", "").replace(" podcasts", "").replace(" Podcast", "").replace(" podcast", "").replace(" Shows", "").replace(" Show", "").replace(" show", "").strip()
+            clean = re.sub(r"\b(podcasts?|poadcasts?|shows?)\b", "", p, flags=re.IGNORECASE).strip()
             if not clean:
                 continue
             variations = [
-                f"{clean} Podcast",
-                f"{clean} Show",
-                f"{clean} Founder Interview",
-                f"{clean} Host Interview",
-                f"Top {clean} Podcast",
-                f"B2B {clean} Podcast",
+                f"{clean} Podcast{geo_suffix}",
+                f"{clean} Host Interview{geo_suffix}",
+                f"Top {clean} Show{geo_suffix}",
+                f"{clean} Founder and Creator Podcast{geo_suffix}",
+                f"Independent {clean} Podcast{geo_suffix}",
+                f"Weekly {clean} Podcast{geo_suffix}",
             ]
             for v in variations:
                 if v not in results:
                     results.append(v)
 
-    return results[:8]
+    return results[:10]
 
 
 @dataclass
@@ -759,9 +770,39 @@ class ResearchWorkflowManager:
                 # Searches across user-specified podcast topic keywords across YouTube & LinkedIn
                 SEARCH_KEYWORDS = generate_search_keyword_variations(keyword)
                 seen_urls: set[str] = set()
+                seen_channel_urls: set[str] = set()
+                seen_channel_names: set[str] = set()
+                seen_podcast_names: set[str] = set()
+                seen_host_names: set[str] = set()
+                seen_emails: set[str] = set()
                 total_processed = 0
                 cycle = 0
                 consecutive_empty_cycles = 0
+
+                # Preload existing researched entities from database to prioritize discovering NEW podcasts
+                try:
+                    with SessionLocal() as db_pre:
+                        prev_p = db_pre.query(Podcast.podcast_name, Podcast.youtube_channel_url).filter(Podcast.agency_id == agency_id).all()
+                        for p_n, yt_u in prev_p:
+                            if p_n:
+                                clean_pn = re.sub(r"[^\w\s]", "", p_n.lower()).strip()
+                                if clean_pn:
+                                    seen_podcast_names.add(clean_pn)
+                                    seen_channel_names.add(clean_pn)
+                            if yt_u:
+                                seen_channel_urls.add(canonicalize_url(yt_u).lower().rstrip("/"))
+                        prev_h = db_pre.query(Person.full_name).filter(Person.agency_id == agency_id, Person.role_type == "host").all()
+                        for (h_n,) in prev_h:
+                            if h_n:
+                                clean_hn = re.sub(r"[^\w\s]", "", h_n.lower()).strip()
+                                if clean_hn and clean_hn not in ("pending id", "unverified host", "none"):
+                                    seen_host_names.add(clean_hn)
+                        prev_c = db_pre.query(Contact.email).filter(Contact.agency_id == agency_id).all()
+                        for (c_em,) in prev_c:
+                            if c_em and c_em.strip():
+                                seen_emails.add(c_em.strip().lower())
+                except Exception as pre_err:
+                    logger.debug("Notice: preloading seen entities skipped: %s", pre_err)
 
                 while not is_stop():
                     current_kw = SEARCH_KEYWORDS[cycle % len(SEARCH_KEYWORDS)]
@@ -800,39 +841,28 @@ class ResearchWorkflowManager:
                                 yt_results = parse_youtube_search_results_from_html(yt_html)
                                 for y in yt_results:
                                     candidate_url = y.get("video_url") or y.get("channel_url")
-                                    if candidate_url and candidate_url not in seen_urls:
-                                        seen_urls.add(candidate_url)
-                                        ch_name = y.get("channel_name") or y.get("title") or current_kw
-                                        batch_candidates.append({
-                                            "post_url": candidate_url,
-                                            "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}",
-                                            "posting_account": ch_name,
-                                            "posting_account_url": y.get("channel_url"),
-                                            "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
-                                            "has_video_element": True,
-                                            "published_label": "YouTube",
-                                            "keywords_matched": [current_kw, "podcast"],
-                                            "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
-                                            "comments": [],
-                                            "youtube_channel_url": y.get("channel_url"),
-                                            "podcast_name": ch_name,
-                                            "episode_title": y.get("title"),
-                                        })
-                        except Exception as yt_err:
-                            logger.warning("YouTube search step encountered error: %s", yt_err)
-                    else:
-                        # Zero-RAM Cloud Discovery Mode via direct YouTube HTTP search
-                        try:
-                            from app.services.page_extractor import search_youtube_http
-                            yt_results = await search_youtube_http(yt_query, max_results=8)
-                            for y in yt_results:
-                                candidate_url = y.get("video_url") or y.get("channel_url")
-                                if candidate_url and candidate_url not in seen_urls:
+                                    if not candidate_url or candidate_url in seen_urls:
+                                        continue
+                                    ch_name = (y.get("channel_name") or y.get("title") or current_kw).strip()
+                                    clean_ch = re.sub(r"[^\w\s]", "", ch_name.lower()).strip() if ch_name else ""
+                                    ch_u = canonicalize_url(y.get("channel_url")) or ""
+                                    clean_chu = ch_u.lower().rstrip("/") if ch_u else ""
+
+                                    # Skip if this channel or podcast was already discovered
+                                    if clean_chu and clean_chu in seen_channel_urls:
+                                        continue
+                                    if clean_ch and len(clean_ch) >= 4 and (clean_ch in seen_channel_names or clean_ch in seen_podcast_names):
+                                        continue
+
                                     seen_urls.add(candidate_url)
-                                    ch_name = y.get("channel_name") or y.get("title") or current_kw
+                                    if clean_chu:
+                                        seen_channel_urls.add(clean_chu)
+                                    if clean_ch:
+                                        seen_channel_names.add(clean_ch)
+
                                     batch_candidates.append({
                                         "post_url": candidate_url,
-                                        "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}. {y.get('description', '')}",
+                                        "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}",
                                         "posting_account": ch_name,
                                         "posting_account_url": y.get("channel_url"),
                                         "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
@@ -845,6 +875,49 @@ class ResearchWorkflowManager:
                                         "podcast_name": ch_name,
                                         "episode_title": y.get("title"),
                                     })
+                        except Exception as yt_err:
+                            logger.warning("YouTube search step encountered error: %s", yt_err)
+                    else:
+                        # Zero-RAM Cloud Discovery Mode via direct YouTube HTTP search
+                        try:
+                            from app.services.page_extractor import search_youtube_http
+                            yt_results = await search_youtube_http(yt_query, max_results=16)
+                            for y in yt_results:
+                                candidate_url = y.get("video_url") or y.get("channel_url")
+                                if not candidate_url or candidate_url in seen_urls:
+                                    continue
+                                ch_name = (y.get("channel_name") or y.get("title") or current_kw).strip()
+                                clean_ch = re.sub(r"[^\w\s]", "", ch_name.lower()).strip() if ch_name else ""
+                                ch_u = canonicalize_url(y.get("channel_url")) or ""
+                                clean_chu = ch_u.lower().rstrip("/") if ch_u else ""
+
+                                # Skip if this channel or podcast was already discovered
+                                if clean_chu and clean_chu in seen_channel_urls:
+                                    continue
+                                if clean_ch and len(clean_ch) >= 4 and (clean_ch in seen_channel_names or clean_ch in seen_podcast_names):
+                                    continue
+
+                                seen_urls.add(candidate_url)
+                                if clean_chu:
+                                    seen_channel_urls.add(clean_chu)
+                                if clean_ch:
+                                    seen_channel_names.add(clean_ch)
+
+                                batch_candidates.append({
+                                    "post_url": candidate_url,
+                                    "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}. {y.get('description', '')}",
+                                    "posting_account": ch_name,
+                                    "posting_account_url": y.get("channel_url"),
+                                    "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
+                                    "has_video_element": True,
+                                    "published_label": "YouTube",
+                                    "keywords_matched": [current_kw, "podcast"],
+                                    "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
+                                    "comments": [],
+                                    "youtube_channel_url": y.get("channel_url"),
+                                    "podcast_name": ch_name,
+                                    "episode_title": y.get("title"),
+                                })
                         except Exception as yt_err:
                             logger.warning("Cloud YouTube HTTP search step error: %s", yt_err)
 
@@ -878,9 +951,17 @@ class ResearchWorkflowManager:
                                     html = await active_browser.get_html()
                                     parsed = parse_linkedin_posts_from_html(html, keyword=current_kw)
                                     for item in parsed:
-                                        if item["post_url"] not in seen_urls:
-                                            seen_urls.add(item["post_url"])
-                                            batch_candidates.append(item)
+                                        post_u = item.get("post_url")
+                                        if not post_u or post_u in seen_urls:
+                                            continue
+                                        acct = (item.get("posting_account") or "").strip()
+                                        clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
+                                        if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
+                                            continue
+                                        seen_urls.add(post_u)
+                                        if clean_acct:
+                                            seen_channel_names.add(clean_acct)
+                                        batch_candidates.append(item)
                                     await active_browser.scroll("down", 800)
                         except Exception as li_err:
                             logger.warning("LinkedIn search step encountered error: %s", li_err)
@@ -893,11 +974,17 @@ class ResearchWorkflowManager:
                             t_res = await search_tavily(f'"{current_kw}" podcast {cycle_term}', max_results=6)
                             for r in t_res:
                                 u = r.get("url", "")
-                                if u and u not in seen_urls and not any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
-                                    seen_urls.add(u)
-                                    title = (r.get("title") or current_kw).split("|")[0].strip()[:80]
-                                    ch_url = u if ("youtube.com/@" in u or "youtube.com/channel/" in u or "youtube.com/c/" in u) else None
-                                    batch_candidates.append({
+                                if not u or u in seen_urls or any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
+                                    continue
+                                title = (r.get("title") or current_kw).split("|")[0].strip()[:80]
+                                clean_t = re.sub(r"[^\w\s]", "", title.lower()).strip()
+                                if clean_t and len(clean_t) >= 4 and (clean_t in seen_channel_names or clean_t in seen_podcast_names):
+                                    continue
+                                seen_urls.add(u)
+                                if clean_t:
+                                    seen_channel_names.add(clean_t)
+                                ch_url = u if ("youtube.com/@" in u or "youtube.com/channel/" in u or "youtube.com/c/" in u) else None
+                                batch_candidates.append({
                                         "post_url": u,
                                         "post_caption": r.get("content") or f"{title} - {current_kw}",
                                         "posting_account": title,
@@ -970,6 +1057,13 @@ class ResearchWorkflowManager:
                                     progress=min(95, 28 + (total_processed % 35) * 2),
                                 )
                             else:
+                                if lead_name:
+                                    clean_ln = re.sub(r"[^\w\s]", "", lead_name.lower()).strip()
+                                    if clean_ln and clean_ln not in ("pending id", "unverified host", "none"):
+                                        seen_host_names.add(clean_ln)
+                                if lead_email and lead_email.strip():
+                                    seen_emails.add(lead_email.strip().lower())
+
                                 await self._log(
                                     task_id,
                                     "next_channel",

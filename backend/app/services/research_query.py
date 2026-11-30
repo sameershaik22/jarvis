@@ -184,6 +184,10 @@ def query_research_leads(
 
     records: list[dict[str, Any]] = []
     seen_podcast_ids: set[int] = set()
+    seen_lead_podcasts: set[str] = set()
+    seen_lead_hosts: set[str] = set()
+    seen_lead_emails: set[str] = set()
+    seen_lead_yt: set[str] = set()
 
     task_map: dict[int, str] = {}
     try:
@@ -192,6 +196,8 @@ def query_research_leads(
         task_map = {t.id: t.search_keyword for t in tasks}
     except Exception:
         pass
+
+    import re
 
     for post in posts:
         podcast = post.podcast
@@ -217,6 +223,40 @@ def query_research_leads(
             has_email = bool(lead.get("business_email"))
             if not has_host and not has_email:
                 continue
+
+        # Lead deduplication across multiple posts/videos of the same show or host
+        pod_raw = (lead.get("podcast_name") or "").strip()
+        clean_p = re.sub(r"[^\w\s]", "", pod_raw.lower()).strip()
+        pod_stem = " ".join(w for w in clean_p.split() if w not in ("podcast", "podcasts", "show", "shows", "the", "official", "channel"))
+
+        host_raw = (lead.get("host_full_name") or "").strip()
+        clean_h = re.sub(r"[^\w\s]", "", host_raw.lower()).strip()
+
+        email_val = (lead.get("business_email") or "").strip().lower()
+        yt_u = (lead.get("youtube_channel_url") or "").strip().lower().rstrip("/")
+
+        is_dup = False
+        if email_val and email_val not in ("searching...", "not public", "none") and email_val in seen_lead_emails:
+            is_dup = True
+        elif clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4 and clean_h in seen_lead_hosts:
+            is_dup = True
+        elif pod_stem and len(pod_stem) >= 4 and pod_stem in seen_lead_podcasts:
+            is_dup = True
+        elif yt_u and yt_u in seen_lead_yt:
+            is_dup = True
+
+        if is_dup:
+            continue
+
+        if email_val and email_val not in ("searching...", "not public", "none"):
+            seen_lead_emails.add(email_val)
+        if clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4:
+            seen_lead_hosts.add(clean_h)
+        if pod_stem and len(pod_stem) >= 4:
+            seen_lead_podcasts.add(pod_stem)
+        if yt_u:
+            seen_lead_yt.add(yt_u)
+
         records.append(lead)
 
     # Also include standalone podcasts that weren't attached to a LinkedinPost (if any)
@@ -235,7 +275,39 @@ def query_research_leads(
         host = podcast.host
         comp = host.company_roles[0].company if host and host.company_roles else None
         contact = podcast.contacts[0] if podcast.contacts else None
-        records.append(_build_lead_dict(podcast, None, None, host, comp, contact))
+        lead = _build_lead_dict(podcast, None, None, host, comp, contact)
+
+        pod_raw = (lead.get("podcast_name") or "").strip()
+        clean_p = re.sub(r"[^\w\s]", "", pod_raw.lower()).strip()
+        pod_stem = " ".join(w for w in clean_p.split() if w not in ("podcast", "podcasts", "show", "shows", "the", "official", "channel"))
+        host_raw = (lead.get("host_full_name") or "").strip()
+        clean_h = re.sub(r"[^\w\s]", "", host_raw.lower()).strip()
+        email_val = (lead.get("business_email") or "").strip().lower()
+        yt_u = (lead.get("youtube_channel_url") or "").strip().lower().rstrip("/")
+
+        is_dup = False
+        if email_val and email_val not in ("searching...", "not public", "none") and email_val in seen_lead_emails:
+            is_dup = True
+        elif clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4 and clean_h in seen_lead_hosts:
+            is_dup = True
+        elif pod_stem and len(pod_stem) >= 4 and pod_stem in seen_lead_podcasts:
+            is_dup = True
+        elif yt_u and yt_u in seen_lead_yt:
+            is_dup = True
+
+        if is_dup:
+            continue
+
+        if email_val and email_val not in ("searching...", "not public", "none"):
+            seen_lead_emails.add(email_val)
+        if clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4:
+            seen_lead_hosts.add(clean_h)
+        if pod_stem and len(pod_stem) >= 4:
+            seen_lead_podcasts.add(pod_stem)
+        if yt_u:
+            seen_lead_yt.add(yt_u)
+
+        records.append(lead)
 
     # Apply filters
     dt_from = _parse_date(date_from, end_of_day=False)
