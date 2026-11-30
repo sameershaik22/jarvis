@@ -940,6 +940,43 @@ class ResearchWorkflowManager:
                         except Exception as yt_err:
                             logger.warning("Cloud YouTube HTTP search step error: %s", yt_err)
 
+                        # Resilient fallback if direct YouTube HTTP returned 0 results on cloud IP
+                        if not batch_candidates:
+                            try:
+                                from app.services.tavily_search import search_tavily
+                                yt_web_res = await search_tavily(f"site:youtube.com {current_kw} podcast channel", max_results=6)
+                                for r in yt_web_res:
+                                    u = r.get("url", "")
+                                    if not u or u in seen_urls:
+                                        continue
+                                    if not ("youtube.com" in u or "youtu.be" in u):
+                                        continue
+                                    t = (r.get("title") or "").split("- YouTube")[0].split("|")[0].strip()
+                                    clean_t = re.sub(r"[^\w\s]", "", t.lower()).strip()
+                                    if clean_t and clean_t in seen_channel_names:
+                                        continue
+                                    seen_urls.add(u)
+                                    if clean_t:
+                                        seen_channel_names.add(clean_t)
+                                    ch_u = u if ("/channel/" in u or "/@" in u or "/c/" in u) else None
+                                    batch_candidates.append({
+                                        "post_url": u,
+                                        "post_caption": r.get("content") or f"{t} - {current_kw}",
+                                        "posting_account": t,
+                                        "posting_account_url": ch_u,
+                                        "video_url": u if "watch?v=" in u else None,
+                                        "has_video_element": True,
+                                        "published_label": "YouTube",
+                                        "keywords_matched": [current_kw, "podcast"],
+                                        "external_urls": [u],
+                                        "comments": [],
+                                        "youtube_channel_url": ch_u,
+                                        "podcast_name": t,
+                                        "episode_title": t,
+                                    })
+                            except Exception as yt_fallback_err:
+                                logger.debug("YouTube web fallback error: %s", yt_fallback_err)
+
                     # 2. LinkedIn Discovery (Dedicated LinkedIn Tab in existing Chrome window if active, or Cloud Web Discovery)
                     if browser_started and getattr(active_browser, "is_active", False):
                         li_search_url = build_linkedin_video_search_url(current_kw)
@@ -998,9 +1035,9 @@ class ResearchWorkflowManager:
                                 url=f"https://www.linkedin.com/search/results/content/?keywords={quote_plus(current_kw)}",
                                 progress=min(95, 22 + (cycle % 12) * 5),
                             )
-                            li_results = await search_tavily(f'site:linkedin.com/posts "{current_kw}" {li_term}', max_results=5)
+                            li_results = await search_tavily(f"site:linkedin.com/posts {current_kw} {li_term}", max_results=5)
                             if len(li_results) < 2:
-                                li_in_results = await search_tavily(f'site:linkedin.com/in "{current_kw}" "podcast host"', max_results=4)
+                                li_in_results = await search_tavily(f"site:linkedin.com/in {current_kw} podcast host", max_results=4)
                                 li_results.extend(li_in_results)
                             for r in li_results:
                                 post_u = r.get("url", "")
@@ -1044,7 +1081,7 @@ class ResearchWorkflowManager:
                         try:
                             from app.services.tavily_search import search_tavily
                             cycle_term = ["channel", "host", "founder", "interviews", "episodes"][cycle % 5]
-                            t_res = await search_tavily(f'"{current_kw}" podcast {cycle_term}', max_results=6)
+                            t_res = await search_tavily(f"{current_kw} podcast {cycle_term}", max_results=6)
                             for r in t_res:
                                 u = r.get("url", "")
                                 if not u or u in seen_urls or any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
