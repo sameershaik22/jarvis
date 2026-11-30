@@ -207,7 +207,7 @@ async def discover_host_contacts(
                 "Accept-Language": "en-US,en;q=0.9",
             }
             try:
-                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+                async with httpx.AsyncClient(timeout=4.0, follow_redirects=True, headers=headers) as client:
                     resp = await client.get(youtube_channel_url.rstrip("/"))
                     if resp.status_code == 200:
                         yt_html = resp.text
@@ -252,7 +252,7 @@ async def discover_host_contacts(
                     txt = await browser.read_visible_text(10000)
             else:
                 try:
-                    async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+                    async with httpx.AsyncClient(timeout=3.5, follow_redirects=True) as client:
                         resp = await client.get(candidate_url)
                         if resp.status_code == 200:
                             from bs4 import BeautifulSoup

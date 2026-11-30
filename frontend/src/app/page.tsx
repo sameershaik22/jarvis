@@ -702,14 +702,29 @@ export default function AgentWorkspacePage() {
             <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-cyan-950 text-cyan-300 border border-cyan-800/60">
               {recentLeads.length} leads
             </span>
+            {status?.agent_state === "running" && (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-950/80 text-emerald-400 border border-emerald-700/50">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                Live research active
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <ExportControls
               label="Export Leads"
-              filters={task?.id ? { research_task_id: task.id } : {}}
+              filters={{}}
             />
           </div>
         </div>
+
+        {status?.agent_state === "running" && recentLeads.length > 0 && (
+          <div className="px-4 py-2 bg-cyan-950/40 border-b border-cyan-800/30 flex items-center justify-between text-xs text-cyan-300">
+            <div className="flex items-center gap-2">
+              <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
+              <span>Researching YouTube &amp; LinkedIn for <strong>&apos;{task?.search_keyword || "podcasts"}&apos;</strong>. New leads appear here automatically.</span>
+            </div>
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-sm text-left">

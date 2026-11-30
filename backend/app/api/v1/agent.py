@@ -200,21 +200,16 @@ async def get_agent_status(
     cached_l = _cached_leads.get(agency_id)
     if not cached_l or (now - cached_l[0]) > 2.5:
         try:
+            # Query all deduplicated leads in workspace so the table ALWAYS displays discovered leads
+            all_leads = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=True)
             task_id_for_leads = active_task.id if active_task else None
             if task_id_for_leads is not None:
-                task_leads = query_research_leads(
-                    db=db, agency_id=agency_id, research_task_id=task_id_for_leads, filter_incomplete=True
-                )[:25]
-                if task_leads:
-                    leads_val = task_leads
-                elif running_now:
-                    # Task is currently in progress and discovering fresh leads for this topic.
-                    # Do not show old leads from unrelated past topics (e.g. Real Estate).
-                    leads_val = []
-                else:
-                    leads_val = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=True)[:25]
+                # Prioritize leads discovered by the current task at the top, followed by existing workspace leads
+                current_task_leads = [l for l in all_leads if l.get("research_task_id") == task_id_for_leads]
+                other_leads = [l for l in all_leads if l.get("research_task_id") != task_id_for_leads]
+                leads_val = (current_task_leads + other_leads)[:50]
             else:
-                leads_val = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=True)[:25]
+                leads_val = all_leads[:50]
             _cached_leads[agency_id] = (now, leads_val)
         except Exception:
             leads_val = cached_l[1] if cached_l else []

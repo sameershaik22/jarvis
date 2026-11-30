@@ -233,9 +233,13 @@ def query_research_leads(
                 continue
 
         # Lead deduplication across multiple posts/videos of the same show or host
+        GENERIC_TITLES = {
+            "podcast", "podcasts", "real estate podcast", "real estate podcast in us",
+            "saas podcast", "tech podcast", "ai podcast", "general", "unresolved podcast",
+            "real estate", "commercial real estate", "property podcast", "show", "shows",
+        }
         pod_raw = (lead.get("podcast_name") or "").strip()
         clean_p = re.sub(r"[^\w\s]", "", pod_raw.lower()).strip()
-        pod_stem = " ".join(w for w in clean_p.split() if w not in ("podcast", "podcasts", "show", "shows", "the", "official", "channel"))
 
         host_raw = (lead.get("host_full_name") or "").strip()
         clean_h = re.sub(r"[^\w\s]", "", host_raw.lower()).strip()
@@ -248,7 +252,7 @@ def query_research_leads(
             is_dup = True
         elif clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4 and clean_h in seen_lead_hosts:
             is_dup = True
-        elif pod_stem and len(pod_stem) >= 4 and pod_stem in seen_lead_podcasts:
+        elif clean_p and clean_p not in GENERIC_TITLES and len(clean_p) >= 8 and clean_p in seen_lead_podcasts:
             is_dup = True
         elif yt_u and yt_u in seen_lead_yt:
             is_dup = True
@@ -260,8 +264,8 @@ def query_research_leads(
             seen_lead_emails.add(email_val)
         if clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4:
             seen_lead_hosts.add(clean_h)
-        if pod_stem and len(pod_stem) >= 4:
-            seen_lead_podcasts.add(pod_stem)
+        if clean_p and clean_p not in GENERIC_TITLES and len(clean_p) >= 8:
+            seen_lead_podcasts.add(clean_p)
         if yt_u:
             seen_lead_yt.add(yt_u)
 
@@ -287,7 +291,6 @@ def query_research_leads(
 
         pod_raw = (lead.get("podcast_name") or "").strip()
         clean_p = re.sub(r"[^\w\s]", "", pod_raw.lower()).strip()
-        pod_stem = " ".join(w for w in clean_p.split() if w not in ("podcast", "podcasts", "show", "shows", "the", "official", "channel"))
         host_raw = (lead.get("host_full_name") or "").strip()
         clean_h = re.sub(r"[^\w\s]", "", host_raw.lower()).strip()
         email_val = (lead.get("business_email") or "").strip().lower()
@@ -298,7 +301,7 @@ def query_research_leads(
             is_dup = True
         elif clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4 and clean_h in seen_lead_hosts:
             is_dup = True
-        elif pod_stem and len(pod_stem) >= 4 and pod_stem in seen_lead_podcasts:
+        elif clean_p and clean_p not in GENERIC_TITLES and len(clean_p) >= 8 and clean_p in seen_lead_podcasts:
             is_dup = True
         elif yt_u and yt_u in seen_lead_yt:
             is_dup = True
@@ -310,8 +313,8 @@ def query_research_leads(
             seen_lead_emails.add(email_val)
         if clean_h and clean_h not in ("pending id", "unverified host", "none") and len(clean_h) >= 4:
             seen_lead_hosts.add(clean_h)
-        if pod_stem and len(pod_stem) >= 4:
-            seen_lead_podcasts.add(pod_stem)
+        if clean_p and clean_p not in GENERIC_TITLES and len(clean_p) >= 8:
+            seen_lead_podcasts.add(clean_p)
         if yt_u:
             seen_lead_yt.add(yt_u)
 

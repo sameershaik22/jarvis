@@ -803,22 +803,29 @@ class ResearchWorkflowManager:
                 consecutive_empty_cycles = 0
 
                 # Preload existing researched entities from database to prioritize discovering NEW podcasts
+                GENERIC_IGNORE_TITLES = {
+                    "podcast", "podcasts", "real estate podcast", "real estate podcast in us",
+                    "saas podcast", "tech podcast", "ai podcast", "general", "unresolved podcast",
+                    "real estate", "commercial real estate", "property podcast", "show", "shows",
+                }
                 try:
                     with SessionLocal() as db_pre:
                         prev_p = db_pre.query(Podcast.podcast_name, Podcast.youtube_channel_url).filter(Podcast.agency_id == agency_id).all()
                         for p_n, yt_u in prev_p:
                             if p_n:
                                 clean_pn = re.sub(r"[^\w\s]", "", p_n.lower()).strip()
-                                if clean_pn:
+                                if clean_pn and clean_pn not in GENERIC_IGNORE_TITLES and len(clean_pn) >= 8:
                                     seen_podcast_names.add(clean_pn)
                                     seen_channel_names.add(clean_pn)
                             if yt_u:
-                                seen_channel_urls.add(canonicalize_url(yt_u).lower().rstrip("/"))
+                                clean_yu = canonicalize_url(yt_u)
+                                if clean_yu and "youtube.com" in clean_yu and not clean_yu.endswith("youtube.com"):
+                                    seen_channel_urls.add(clean_yu.lower().rstrip("/"))
                         prev_h = db_pre.query(Person.full_name).filter(Person.agency_id == agency_id, Person.role_type == "host").all()
                         for (h_n,) in prev_h:
                             if h_n:
                                 clean_hn = re.sub(r"[^\w\s]", "", h_n.lower()).strip()
-                                if clean_hn and clean_hn not in ("pending id", "unverified host", "none"):
+                                if clean_hn and clean_hn not in ("pending id", "unverified host", "none") and len(clean_hn) >= 4:
                                     seen_host_names.add(clean_hn)
                         prev_c = db_pre.query(Contact.email).filter(Contact.agency_id == agency_id).all()
                         for (c_em,) in prev_c:
@@ -880,13 +887,14 @@ class ResearchWorkflowManager:
                                     # Skip if this channel or podcast was already discovered
                                     if clean_chu and clean_chu in seen_channel_urls:
                                         continue
-                                    if clean_ch and len(clean_ch) >= 4 and (clean_ch in seen_channel_names or clean_ch in seen_podcast_names):
-                                        continue
+                                    if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
+                                        if clean_ch in seen_channel_names or clean_ch in seen_podcast_names:
+                                            continue
 
                                     seen_urls.add(candidate_url)
                                     if clean_chu:
                                         seen_channel_urls.add(clean_chu)
-                                    if clean_ch:
+                                    if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
                                         seen_channel_names.add(clean_ch)
 
                                     batch_candidates.append({
@@ -923,13 +931,14 @@ class ResearchWorkflowManager:
                                 # Skip if this channel or podcast was already discovered
                                 if clean_chu and clean_chu in seen_channel_urls:
                                     continue
-                                if clean_ch and len(clean_ch) >= 4 and (clean_ch in seen_channel_names or clean_ch in seen_podcast_names):
-                                    continue
+                                if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
+                                    if clean_ch in seen_channel_names or clean_ch in seen_podcast_names:
+                                        continue
 
                                 seen_urls.add(candidate_url)
                                 if clean_chu:
                                     seen_channel_urls.add(clean_chu)
-                                if clean_ch:
+                                if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
                                     seen_channel_names.add(clean_ch)
 
                                 batch_candidates.append({
