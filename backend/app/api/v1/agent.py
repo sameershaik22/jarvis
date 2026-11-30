@@ -204,10 +204,14 @@ async def get_agent_status(
             all_leads = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=True)
             task_id_for_leads = active_task.id if active_task else None
             if task_id_for_leads is not None:
-                # Prioritize leads discovered by the current task at the top, followed by existing workspace leads
+                # Strictly isolate leads to the active search topic so previous/unrelated research doesn't contaminate the table
                 current_task_leads = [l for l in all_leads if l.get("research_task_id") == task_id_for_leads]
-                other_leads = [l for l in all_leads if l.get("research_task_id") != task_id_for_leads]
-                leads_val = (current_task_leads + other_leads)[:50]
+                if running_now:
+                    leads_val = current_task_leads
+                elif current_task_leads:
+                    leads_val = current_task_leads
+                else:
+                    leads_val = []
             else:
                 leads_val = all_leads[:50]
             _cached_leads[agency_id] = (now, leads_val)

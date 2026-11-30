@@ -712,7 +712,7 @@ export default function AgentWorkspacePage() {
           <div className="flex items-center gap-2">
             <ExportControls
               label="Export Leads"
-              filters={{}}
+              filters={task?.id ? { research_task_id: task.id } : {}}
             />
           </div>
         </div>

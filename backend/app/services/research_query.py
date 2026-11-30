@@ -31,6 +31,32 @@ def _parse_date(date_str: str | None, end_of_day: bool = False) -> datetime | No
         return None
 
 
+def _clean_display_show_name(raw_name: str | None, raw_url: str | None = None) -> str:
+    """Normalize raw URLs or slugs into clean, human-readable podcast titles."""
+    if not raw_name or not isinstance(raw_name, str):
+        raw_name = ""
+    clean = raw_name.strip()
+    if clean.startswith("http://") or clean.startswith("https://") or "www." in clean or clean.startswith("/"):
+        from urllib.parse import urlparse
+        import re
+        parsed = urlparse(clean if "://" in clean else f"https://{clean}")
+        path_parts = [p for p in parsed.path.split("/") if p]
+        slug_found = ""
+        for p in reversed(path_parts):
+            words = [w for w in re.split(r"[-_]+", p) if not w.isdigit() and len(w) > 1]
+            if len(words) >= 2:
+                slug_found = " ".join(words)
+                break
+        if slug_found:
+            clean = slug_found.title()
+            if "podcast" not in clean.lower() and "show" not in clean.lower():
+                clean = f"{clean} Podcast"
+        else:
+            domain = parsed.netloc.replace("www.", "").split(".")[0].title()
+            clean = f"{domain} Podcast"
+    return clean or "Podcast Show"
+
+
 def _build_lead_dict(
     podcast: Podcast | None,
     post: LinkedinPost | None,
@@ -97,6 +123,9 @@ def _build_lead_dict(
 
     kw_val = search_keyword or (post.keywords_matched[0] if (post and post.keywords_matched) else "General")
 
+    raw_pod = podcast.podcast_name if podcast else (post.posting_account if post else "Unresolved Podcast")
+    clean_pod_name = _clean_display_show_name(raw_pod, raw_url=raw_post_url)
+
     return {
         "lead_id": lead_id,
         "search_keyword": kw_val,
@@ -106,7 +135,7 @@ def _build_lead_dict(
         "company_id": company.id if company else None,
         "contact_id": contact.id if contact else None,
         "research_task_id": post.research_task_id if post else None,
-        "podcast_name": podcast.podcast_name if podcast else (post.posting_account if post else "Unresolved Podcast"),
+        "podcast_name": clean_pod_name,
         "episode_title": podcast.episode_title if podcast else None,
         "linkedin_post_url": clean_linkedin_url,
         "video_posting_date": (
@@ -122,11 +151,15 @@ def _build_lead_dict(
         "host_linkedin_url": host.linkedin_url if (host and valid_host_name) else None,
         "host_company": (
             company.company_name
-            if company
+            if (company and company.company_name and not company.company_name.startswith("http"))
             else (
                 f"{valid_host_name} Media"
                 if valid_host_name
-                else (podcast.podcast_name if podcast else None)
+                else (
+                    f"{clean_pod_name} Media"
+                    if clean_pod_name and "podcast" not in clean_pod_name.lower() and "media" not in clean_pod_name.lower()
+                    else clean_pod_name
+                )
             )
         ),
         "company_linkedin_url": company.linkedin_url if company else None,

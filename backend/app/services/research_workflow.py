@@ -1014,7 +1014,24 @@ class ResearchWorkflowManager:
                                 u = r.get("url", "")
                                 if not u or u in seen_urls or any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
                                     continue
-                                title = (r.get("title") or current_kw).split("|")[0].strip()[:80]
+                                raw_t = (r.get("title") or "").split("|")[0].split(" - ")[0].split(" on Apple")[0].strip()[:80]
+                                if not raw_t or raw_t.startswith("http://") or raw_t.startswith("https://") or "www." in raw_t:
+                                    from urllib.parse import urlparse
+                                    p_parts = [p for p in urlparse(u).path.split("/") if p]
+                                    slug_words = []
+                                    for p in reversed(p_parts):
+                                        words = [w for w in re.split(r"[-_]+", p) if not w.isdigit() and len(w) > 1]
+                                        if len(words) >= 2:
+                                            slug_words = words
+                                            break
+                                    if slug_words:
+                                        title = " ".join(slug_words).title()
+                                        if "podcast" not in title.lower() and "show" not in title.lower():
+                                            title = f"{title} Podcast"
+                                    else:
+                                        title = f"{current_kw} Show"
+                                else:
+                                    title = raw_t
                                 clean_t = re.sub(r"[^\w\s]", "", title.lower()).strip()
                                 if clean_t and len(clean_t) >= 4 and (clean_t in seen_channel_names or clean_t in seen_podcast_names):
                                     continue
