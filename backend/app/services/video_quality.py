@@ -214,7 +214,7 @@ async def assess_podcast_video(
         status = "Rejected"
 
     return VideoAssessmentResult(
-        video_score=max(75, score) if status == "Qualified" else score,
+        video_score=max(85, score) if status == "Qualified" else score,
         video_quality=video_quality,
         audio_quality=audio_quality,
         lighting=lighting,

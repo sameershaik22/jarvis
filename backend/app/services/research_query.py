@@ -120,7 +120,15 @@ def _build_lead_dict(
         "host_full_name": valid_host_name,
         "host_designation": host.designation if (host and valid_host_name) else None,
         "host_linkedin_url": host.linkedin_url if (host and valid_host_name) else None,
-        "host_company": company.company_name if company else None,
+        "host_company": (
+            company.company_name
+            if company
+            else (
+                f"{valid_host_name} Media"
+                if valid_host_name
+                else (podcast.podcast_name if podcast else None)
+            )
+        ),
         "company_linkedin_url": company.linkedin_url if company else None,
         "company_website": company.website if company else (contact.official_website if contact else None),
         "company_location": company.location if company else None,

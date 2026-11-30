@@ -9,7 +9,9 @@ from app.services.page_extractor import canonicalize_url, classify_external_link
 
 HOST_PATTERNS = [
     re.compile(r"(?:hosted by|your host[,:\s]+|podcast host[,:\s]+|host[,:\s]+)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})", re.IGNORECASE),
-    re.compile(r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})\s+(?:hosts|is the host of|welcomes)", re.IGNORECASE),
+    re.compile(r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})\s+(?:hosts|is the host of|welcomes|interviews|presents)", re.IGNORECASE),
+    re.compile(r"(?:with host|with your host)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})", re.IGNORECASE),
+    re.compile(r"^([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2}):\s+[A-Z]", re.MULTILINE),
 ]
 
 GUEST_EXCLUSION_PATTERNS = [
@@ -127,7 +129,13 @@ async def identify_podcast_host(
     if not host_name and posting_account and not is_company_acct and is_valid_person_name(posting_account, podcast_name):
         if posting_account.lower() not in guest_names:
             host_name = posting_account
-            confidence = 72
+            confidence = 88
+
+    # If podcast name itself is an actual person's name (creator channels like 'Varun Mayya', 'Nikhil Kamath')
+    if not host_name and podcast_name and is_valid_person_name(podcast_name):
+        if podcast_name.lower() not in guest_names:
+            host_name = podcast_name
+            confidence = 90
 
     # If host still not identified, search Tavily for podcast host
     if not host_name and podcast_name:

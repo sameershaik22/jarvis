@@ -34,6 +34,7 @@ class DiscoveredContact:
     verification_status: str  # Verified | Partially Verified | Unverified | Possible Match | Manual Review Required
     confidence_score: int
     notes: str
+    discovered_host: str | None = None
 
 
 def categorize_email(email: str, host_name: str | None, source_type: str) -> str:
@@ -215,12 +216,13 @@ async def discover_host_contacts(
 
         if yt_html:
             yt_about = parse_youtube_about_from_html(yt_html, youtube_channel_url)
+            discovered_host = yt_about.get("host_candidate")
             if yt_about["websites"] and not official_website:
                 official_website = yt_about["websites"][0]
             for email in yt_about["emails"]:
                 if email not in seen_emails:
                     seen_emails.add(email)
-                    cat = categorize_email(email, host_name, "YouTube About")
+                    cat = categorize_email(email, host_name or discovered_host, "YouTube About")
                     discovered.append(
                         DiscoveredContact(
                             email=email,
@@ -234,6 +236,7 @@ async def discover_host_contacts(
                             verification_status="Partially Verified",
                             confidence_score=78,
                             notes="Discovered in original podcast YouTube channel About section.",
+                            discovered_host=discovered_host,
                         )
                     )
 

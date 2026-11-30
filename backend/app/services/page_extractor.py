@@ -69,7 +69,13 @@ def extract_emails_from_text(text: str) -> list[str]:
                 if trailing.isalpha() and len(trailing) >= 2:
                     lower = lower[:idx + len(tld)]
                     break
-        domain = lower.split("@")[-1]
+        parts = lower.split("@")
+        if len(parts) != 2:
+            continue
+        local_part, domain = parts[0], parts[1]
+        # Filter out junk scraper artifacts (e.g. 1@withoyster.com, purely numeric, or < 2 chars)
+        if len(local_part) < 2 or local_part.isdigit() or len(local_part) > 60:
+            continue
         if domain in NOISE_EMAIL_DOMAINS:
             continue
         if any(lower.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif")):
@@ -147,8 +153,13 @@ def build_linkedin_video_search_url(keyword: str = "Real Estate Podcast") -> str
     )
 
 
-def build_youtube_search_url(query: str) -> str:
-    return f"https://www.youtube.com/results?search_query={quote_plus(query.strip())}"
+def build_youtube_search_url(query: str, sort_by: str = "relevance") -> str:
+    sp_param = ""
+    if sort_by == "recent":
+        sp_param = "&sp=CAI%253D"
+    elif sort_by == "channel":
+        sp_param = "&sp=EgIQAg%253D%253D"
+    return f"https://www.youtube.com/results?search_query={quote_plus(query.strip())}{sp_param}"
 
 
 def build_google_search_url(query: str) -> str:
@@ -437,7 +448,7 @@ def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
     return results
 
 
-async def search_youtube_http(query: str, max_results: int = 16) -> list[dict[str, Any]]:
+async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = "relevance") -> list[dict[str, Any]]:
     """Fast, low-memory direct YouTube search via HTTP without headless Chromium.
 
     Extracts genuine YouTube video and channel cards directly from YouTube initial data.
@@ -447,7 +458,12 @@ async def search_youtube_http(query: str, max_results: int = 16) -> list[dict[st
         "Accept-Language": "en-US,en;q=0.9",
     }
     encoded = "+".join(query.strip().split())
-    url = f"https://www.youtube.com/results?search_query={encoded}"
+    sp_param = ""
+    if sort_by == "recent":
+        sp_param = "&sp=CAI%253D"
+    elif sort_by == "channel":
+        sp_param = "&sp=EgIQAg%253D%253D"
+    url = f"https://www.youtube.com/results?search_query={encoded}{sp_param}"
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(url)
@@ -527,12 +543,20 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
         m = re.search(r'"channelMetadataRenderer":\s*\{"title":\s*"([^"]+)"', combined_text)
         if m:
             channel_name = m.group(1)
+
+    # Extract host candidate from channel description or about text if explicitly mentioned
+    host_candidate = None
+    m_host = re.search(r"(?:hosted by|host[,:\s]+|creator[,:\s]+)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})", combined_text, re.IGNORECASE)
+    if m_host:
+        host_candidate = m_host.group(1).strip()
+
     return {
         "channel_name": channel_name,
         "channel_url": canonicalize_url(channel_url) or channel_url,
         "emails": emails,
         "websites": websites[:10],
         "description": text[:3000],
+        "host_candidate": host_candidate,
     }
 
 

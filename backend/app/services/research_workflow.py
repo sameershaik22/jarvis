@@ -101,6 +101,16 @@ def generate_search_keyword_variations(primary_keyword: str) -> list[str]:
             f"Real Estate Broker and Agent Podcast{geo_suffix}",
             f"Real Estate Development Podcast{geo_suffix}",
             f"Real Estate Capital and Financing Show{geo_suffix}",
+            f"Industrial Real Estate Podcast{geo_suffix}",
+            f"Latest Real Estate Podcast 2026{geo_suffix}",
+            f"Top Real Estate Investing Show 2025{geo_suffix}",
+            f"Recent Real Estate Episodes{geo_suffix}",
+            f"CRE Daily Market Podcast{geo_suffix}",
+            f"Real Estate Syndication Podcast{geo_suffix}",
+            f"Short Term Rental Investment Podcast{geo_suffix}",
+            f"Land and Property Acquisition Podcast{geo_suffix}",
+            f"Real Estate Technology Show{geo_suffix}",
+            f"New Real Estate Channels{geo_suffix}",
         ]
         for r in re_defaults:
             if r not in results:
@@ -113,17 +123,23 @@ def generate_search_keyword_variations(primary_keyword: str) -> list[str]:
                 continue
             variations = [
                 f"{clean} Podcast{geo_suffix}",
+                f"Latest {clean} Podcast 2026{geo_suffix}",
+                f"Top {clean} Show 2025{geo_suffix}",
                 f"{clean} Host Interview{geo_suffix}",
-                f"Top {clean} Show{geo_suffix}",
                 f"{clean} Founder and Creator Podcast{geo_suffix}",
+                f"B2B {clean} Podcast{geo_suffix}",
                 f"Independent {clean} Podcast{geo_suffix}",
-                f"Weekly {clean} Podcast{geo_suffix}",
+                f"Weekly {clean} Episodes{geo_suffix}",
+                f"New {clean} Podcast Channels{geo_suffix}",
+                f"Recent {clean} Talks and Interviews{geo_suffix}",
+                f"{clean} Leadership Podcast{geo_suffix}",
+                f"{clean} Studio Podcast Show{geo_suffix}",
             ]
             for v in variations:
                 if v not in results:
                     results.append(v)
 
-    return results[:10]
+    return results[:30]
 
 
 @dataclass
@@ -608,15 +624,22 @@ class ResearchWorkflowManager:
         # Persist normalized entities cleanly (strictly valid individual persons, not channel brands)
         host_person = None
         from app.services.host_identifier import is_valid_person_name
-        if host_res.host_name and is_valid_person_name(host_res.host_name, orig_res.podcast_name):
+        effective_host_name = host_res.host_name
+        if not effective_host_name and contacts_found:
+            for c in contacts_found:
+                if getattr(c, "discovered_host", None) and is_valid_person_name(c.discovered_host, orig_res.podcast_name):
+                    effective_host_name = c.discovered_host
+                    break
+
+        if effective_host_name and is_valid_person_name(effective_host_name, orig_res.podcast_name):
             host_person = upsert_host_person(
                 db=db,
-                full_name=host_res.host_name,
+                full_name=effective_host_name,
                 linkedin_url=comp_res.host_linkedin_url or host_res.host_linkedin_url,
                 designation=comp_res.host_designation or host_res.host_role,
                 location=comp_res.company_location,
                 identity_status=ver.identity_status,
-                confidence_score=ver.confidence_score,
+                confidence_score=max(ver.confidence_score, host_res.confidence_score),
                 manual_review_required=ver.manual_review_required or host_res.manual_review_required,
                 notes=f"{host_res.notes} | {ver.notes}",
                 agency_id=agency_id,
@@ -810,19 +833,25 @@ class ResearchWorkflowManager:
                     batch_candidates: list[dict[str, Any]] = []
 
                     # 1. YouTube Discovery (Dedicated YouTube Tab in Chrome if active, or high-speed Zero-RAM HTTP search)
-                    cycle_mod = (cycle - 1) % 5
+                    cycle_mod = (cycle - 1) % 6
+                    sort_mode = "relevance"
                     if cycle_mod == 0:
                         yt_query = f"{current_kw} podcast" if "podcast" not in current_kw.lower() else current_kw
                     elif cycle_mod == 1:
-                        yt_query = f"Top {current_kw} podcast"
+                        yt_query = f"Latest {current_kw} 2026"
+                        sort_mode = "recent"
                     elif cycle_mod == 2:
-                        yt_query = f"Best {current_kw} podcast host interview"
+                        yt_query = f"Top {current_kw} podcast channel"
+                        sort_mode = "channel"
                     elif cycle_mod == 3:
+                        yt_query = f"Best {current_kw} podcast host interview"
+                    elif cycle_mod == 4:
                         yt_query = f"{current_kw} founder podcast show"
+                        sort_mode = "recent"
                     else:
                         yt_query = f"{current_kw} podcast episode"
 
-                    yt_search_url = build_youtube_search_url(yt_query)
+                    yt_search_url = build_youtube_search_url(yt_query, sort_by=sort_mode)
                     await self._log(
                         task_id,
                         "youtube_search",
@@ -881,7 +910,7 @@ class ResearchWorkflowManager:
                         # Zero-RAM Cloud Discovery Mode via direct YouTube HTTP search
                         try:
                             from app.services.page_extractor import search_youtube_http
-                            yt_results = await search_youtube_http(yt_query, max_results=16)
+                            yt_results = await search_youtube_http(yt_query, max_results=16, sort_by=sort_mode)
                             for y in yt_results:
                                 candidate_url = y.get("video_url") or y.get("channel_url")
                                 if not candidate_url or candidate_url in seen_urls:
