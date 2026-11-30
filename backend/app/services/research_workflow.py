@@ -802,37 +802,18 @@ class ResearchWorkflowManager:
                 cycle = 0
                 consecutive_empty_cycles = 0
 
-                # Preload existing researched entities from database to prioritize discovering NEW podcasts
                 GENERIC_IGNORE_TITLES = {
                     "podcast", "podcasts", "real estate podcast", "real estate podcast in us",
                     "saas podcast", "tech podcast", "ai podcast", "general", "unresolved podcast",
                     "real estate", "commercial real estate", "property podcast", "show", "shows",
                 }
-                try:
-                    with SessionLocal() as db_pre:
-                        prev_p = db_pre.query(Podcast.podcast_name, Podcast.youtube_channel_url).filter(Podcast.agency_id == agency_id).all()
-                        for p_n, yt_u in prev_p:
-                            if p_n:
-                                clean_pn = re.sub(r"[^\w\s]", "", p_n.lower()).strip()
-                                if clean_pn and clean_pn not in GENERIC_IGNORE_TITLES and len(clean_pn) >= 8:
-                                    seen_podcast_names.add(clean_pn)
-                                    seen_channel_names.add(clean_pn)
-                            if yt_u:
-                                clean_yu = canonicalize_url(yt_u)
-                                if clean_yu and "youtube.com" in clean_yu and not clean_yu.endswith("youtube.com"):
-                                    seen_channel_urls.add(clean_yu.lower().rstrip("/"))
-                        prev_h = db_pre.query(Person.full_name).filter(Person.agency_id == agency_id, Person.role_type == "host").all()
-                        for (h_n,) in prev_h:
-                            if h_n:
-                                clean_hn = re.sub(r"[^\w\s]", "", h_n.lower()).strip()
-                                if clean_hn and clean_hn not in ("pending id", "unverified host", "none") and len(clean_hn) >= 4:
-                                    seen_host_names.add(clean_hn)
-                        prev_c = db_pre.query(Contact.email).filter(Contact.agency_id == agency_id).all()
-                        for (c_em,) in prev_c:
-                            if c_em and c_em.strip():
-                                seen_emails.add(c_em.strip().lower())
-                except Exception as pre_err:
-                    logger.debug("Notice: preloading seen entities skipped: %s", pre_err)
+                # Track entities discovered in current task execution to avoid duplicate processing across cycles
+                seen_urls: set[str] = set()
+                seen_channel_urls: set[str] = set()
+                seen_channel_names: set[str] = set()
+                seen_podcast_names: set[str] = set()
+                seen_emails: set[str] = set()
+                seen_host_names: set[str] = set()
 
                 while not is_stop():
                     current_kw = SEARCH_KEYWORDS[cycle % len(SEARCH_KEYWORDS)]
@@ -959,7 +940,7 @@ class ResearchWorkflowManager:
                         except Exception as yt_err:
                             logger.warning("Cloud YouTube HTTP search step error: %s", yt_err)
 
-                    # 2. LinkedIn Discovery (Dedicated LinkedIn Tab in existing Chrome window if active)
+                    # 2. LinkedIn Discovery (Dedicated LinkedIn Tab in existing Chrome window if active, or Cloud Web Discovery)
                     if browser_started and getattr(active_browser, "is_active", False):
                         li_search_url = build_linkedin_video_search_url(current_kw)
                         await self._log(
@@ -1003,6 +984,60 @@ class ResearchWorkflowManager:
                                     await active_browser.scroll("down", 800)
                         except Exception as li_err:
                             logger.warning("LinkedIn search step encountered error: %s", li_err)
+                    else:
+                        # Cloud LinkedIn Discovery via targeted web search (Zero-RAM mode)
+                        try:
+                            from app.services.tavily_search import search_tavily
+                            from urllib.parse import quote_plus
+                            li_term = ["podcast video", "podcast host", "founder interview", "podcast episode", "creator show"][cycle % 5]
+                            await self._log(
+                                task_id,
+                                "linkedin_search",
+                                "search",
+                                f"Searching LinkedIn for '{current_kw}' {li_term} (cycle {cycle})...",
+                                url=f"https://www.linkedin.com/search/results/content/?keywords={quote_plus(current_kw)}",
+                                progress=min(95, 22 + (cycle % 12) * 5),
+                            )
+                            li_results = await search_tavily(f'site:linkedin.com/posts "{current_kw}" {li_term}', max_results=5)
+                            if len(li_results) < 2:
+                                li_in_results = await search_tavily(f'site:linkedin.com/in "{current_kw}" "podcast host"', max_results=4)
+                                li_results.extend(li_in_results)
+                            for r in li_results:
+                                post_u = r.get("url", "")
+                                if not post_u or post_u in seen_urls:
+                                    continue
+                                if not ("linkedin.com/posts" in post_u or "linkedin.com/feed" in post_u or "linkedin.com/in" in post_u):
+                                    continue
+                                raw_title = r.get("title") or ""
+                                acct_m = re.search(r"^([^|\-:–—]+?)(?:\s+(?:on\s+LinkedIn|[-|–—]|\–|\—))", raw_title)
+                                acct = acct_m.group(1).strip() if acct_m else raw_title.split("-")[0].strip()[:50]
+                                if not acct or acct.lower() in ("linkedin", "post", "activity", "video"):
+                                    acct = f"{current_kw} Host"
+                                clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
+                                if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
+                                    continue
+                                content = r.get("content") or ""
+                                pod_m = re.search(r"(?:podcast|show):\s*([\"'‘“]?)([A-Za-z0-9\s&'-]{3,50})\1", content, re.IGNORECASE)
+                                pod_name = pod_m.group(2).strip() if pod_m else (f"{acct} Podcast" if "podcast" not in acct.lower() else acct)
+                                seen_urls.add(post_u)
+                                if clean_acct:
+                                    seen_channel_names.add(clean_acct)
+                                batch_candidates.append({
+                                    "post_url": post_u,
+                                    "post_caption": content or raw_title,
+                                    "posting_account": acct,
+                                    "posting_account_url": post_u if "linkedin.com/in" in post_u else None,
+                                    "video_url": post_u,
+                                    "has_video_element": True,
+                                    "published_label": "LinkedIn",
+                                    "keywords_matched": [current_kw, "podcast", "linkedin"],
+                                    "external_urls": [post_u],
+                                    "comments": [],
+                                    "podcast_name": pod_name,
+                                    "episode_title": raw_title[:100],
+                                })
+                        except Exception as li_err:
+                            logger.warning("Cloud LinkedIn search encountered error: %s", li_err)
 
                     # 3. Augmented discovery via Tavily if candidates are low
                     if len(batch_candidates) < 3 and not is_stop():
@@ -1102,12 +1137,12 @@ class ResearchWorkflowManager:
                             lead_name = res.get("host_name")
                             lead_email = res.get("email")
                             status_val = res.get("status") or "Processed"
-                            if not lead_name and not lead_email:
+                            if status_val == "Rejected":
                                 await self._log(
                                     task_id,
-                                    "filter_incomplete",
+                                    "filter_rejected",
                                     "skip",
-                                    f"Candidate '{channel_name}' has incomplete data (no host or email). Filtered out. Advancing...",
+                                    f"Candidate '{channel_name}' rejected (Video quality score below threshold). Advancing...",
                                     url=target_url,
                                     progress=min(95, 28 + (total_processed % 35) * 2),
                                 )
@@ -1119,17 +1154,25 @@ class ResearchWorkflowManager:
                                 if lead_email and lead_email.strip():
                                     seen_emails.add(lead_email.strip().lower())
 
+                                if lead_email:
+                                    log_msg = f"Retrieved podcast '{channel_name}' (Host: {lead_name or 'Pending ID'}, Email: {lead_email}). Saved."
+                                elif lead_name:
+                                    log_msg = f"Retrieved podcast '{channel_name}' (Host: {lead_name}, Email searching...). Saved."
+                                else:
+                                    log_msg = f"Retrieved podcast '{channel_name}' (Status: {status_val}). Saved to workspace."
+
                                 await self._log(
                                     task_id,
                                     "next_channel",
                                     "continue",
-                                    f"Retrieved lead '{lead_name or channel_name}' (Status: {status_val}, Email: {lead_email or 'Not public'}). Saved to PostgreSQL.",
+                                    log_msg,
                                     url=target_url,
                                     progress=min(95, 28 + (total_processed % 35) * 2),
                                 )
                                 # Invalidate cache immediately so new lead appears in dashboard table in real time
                                 from app.api.v1.agent import invalidate_agent_cache
                                 invalidate_agent_cache(agency_id)
+                                await self.events.publish({"type": "lead_discovered", "task_id": task_id, "channel": channel_name})
                         except Exception as exc:
                             logger.warning("Error processing channel '%s': %s", channel_name, exc)
                             await self._log(

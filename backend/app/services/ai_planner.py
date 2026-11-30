@@ -57,7 +57,12 @@ def extract_keyword_from_text(command: str) -> str:
 
     cleaned = command.strip()
 
-    # 1. Strip leading action triggers
+    # 1. Normalize common typos and variations
+    cleaned = re.sub(r"\bpoadcasts?\b", "Podcast", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\brealestate\b", "Real Estate", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\blinkden\b", "LinkedIn", cleaned, flags=re.IGNORECASE)
+
+    # 2. Strip leading action triggers
     lead_patterns = [
         r"^(?:can\s+you\s+)?(?:please\s+)?(?:search|find|look\s+for|research|discover|scrape|get|show\s+me)\s+(?:for\s+)?(?:me\s+)?",
         r"^(?:start\s+automation\s+for|automate\s+search\s+for|run\s+research\s+on)\s+",
@@ -68,7 +73,7 @@ def extract_keyword_from_text(command: str) -> str:
     for pat in lead_patterns:
         cleaned = re.sub(pat, "", cleaned, flags=re.IGNORECASE).strip()
 
-    # 2. Strip trailing boilerplates
+    # 3. Strip trailing boilerplates
     trail_patterns = [
         r"\s+(?:and\s+)?show\s+me\s+what\s+results\s+(?:is\s+it\s+giving|it\s+gives|are\s+there).*$",
         r"\s+(?:and\s+)?show\s+me\s+results.*$",
@@ -84,6 +89,7 @@ def extract_keyword_from_text(command: str) -> str:
         r"\s+leads\s+to\s+(?:excel|csv|xlsx).*$",
         r"\s+to\s+(?:excel|csv|xlsx).*$",
         r"\s+leads.*$",
+        r"\s+right.*$",
     ]
     for pat in trail_patterns:
         cleaned = re.sub(pat, "", cleaned, flags=re.IGNORECASE).strip()
@@ -95,6 +101,10 @@ def extract_keyword_from_text(command: str) -> str:
     # Normalize 's podcast' shorthand or typo to 'SaaS Podcast'
     cleaned = re.sub(r"\b[sS]\s+[pP]odcast\b", "SaaS Podcast", cleaned)
 
+    # Deduplicate repeated 'podcast' words (e.g. 'Real Estate Podcast in US Podcast' -> 'Real Estate Podcast in US')
+    cleaned = re.sub(r"\b([Pp]odcasts?)\s+(in\s+us|in\s+usa)\s+[Pp]odcasts?\b", r"\1 \2", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b[Pp]odcasts?\s+[Pp]odcasts?\b", "Podcast", cleaned, flags=re.IGNORECASE)
+
     if "podcast" not in cleaned.lower() and "show" not in cleaned.lower():
         cleaned = f"{cleaned} Podcast"
 
@@ -104,7 +114,7 @@ def extract_keyword_from_text(command: str) -> str:
         w_lower = w.lower()
         if w_lower == "saas":
             capitalized.append("SaaS")
-        elif w_lower in ("ai", "b2b", "b2c", "cto", "ceo", "cmo", "vc", "cre", "it", "llm", "hr"):
+        elif w_lower in ("ai", "b2b", "b2c", "cto", "ceo", "cmo", "vc", "cre", "it", "llm", "hr", "us", "usa", "uk"):
             capitalized.append(w.upper())
         elif w_lower in ("and", "or", "for", "of", "in", "on", "with", "the", "to", "by"):
             capitalized.append(w_lower)

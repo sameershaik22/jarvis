@@ -37,6 +37,7 @@ interface LeadItem {
   identity_verification_status: string;
   video_quality_score?: number | null;
   youtube_channel_url?: string | null;
+  linkedin_post_url?: string | null;
   original_podcast_url?: string | null;
   research_date?: string | null;
   discovered_at?: string | null;
@@ -811,6 +812,17 @@ export default function AgentWorkspacePage() {
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1.5 justify-end">
+                        {r.linkedin_post_url && (
+                          <a
+                            href={r.linkedin_post_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-sky-400 transition-colors"
+                            title="Open LinkedIn Post"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
                         {r.youtube_channel_url && (
                           <a
                             href={r.youtube_channel_url}

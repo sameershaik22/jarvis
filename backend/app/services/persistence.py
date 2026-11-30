@@ -76,6 +76,7 @@ def upsert_linkedin_post(
         .first()
     )
     if existing:
+        existing.research_task_id = research_task_id
         if post_data.get("post_caption") and len(post_data["post_caption"]) > len(existing.post_caption or ""):
             existing.post_caption = post_data["post_caption"]
         if post_data.get("video_url") and not existing.video_url:

@@ -201,7 +201,7 @@ async def get_agent_status(
     if not cached_l or (now - cached_l[0]) > 2.5:
         try:
             # Query all deduplicated leads in workspace so the table ALWAYS displays discovered leads
-            all_leads = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=True)
+            all_leads = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=False)
             task_id_for_leads = active_task.id if active_task else None
             if task_id_for_leads is not None:
                 # Strictly isolate leads to the active search topic so previous/unrelated research doesn't contaminate the table
