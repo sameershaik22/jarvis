@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import asyncio
+from io import BytesIO
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from openpyxl import load_workbook
+
+from app.db.models import ResearchTask
+from app.db.session import SessionLocal
+from app.services.research_query import query_research_leads
+from app.services.research_workflow import workflow_manager
+from app.services.video_quality import assess_podcast_video
+
+
+@pytest.mark.asyncio
+async def test_video_quality_does_not_qualify_merely_for_name_or_email():
+    """Requirement 6: Never mark a lead Qualified simply because a name/email was found or topic matched weakly."""
+    non_podcast = await assess_podcast_video(
+        caption="John Smith ceo@company.com hiring marketing manager in real estate",
+        frame_paths=[],
+        video_meta={"found": False},
+        audio_accessible=False,
+        quality_threshold=65,
+        keyword="Real Estate Podcast",
+    )
+    assert non_podcast.qualification_status == "Rejected"
+
+    off_topic_podcast = await assess_podcast_video(
+        caption="Episode 45 of Cooking & Baking Show with Host Chef Bob (chef@bakery.com) on YouTube",
+        frame_paths=[],
+        video_meta={"found": True},
+        audio_accessible=False,
+        quality_threshold=65,
+        keyword="Real Estate Podcast",
+    )
+    assert off_topic_podcast.qualification_status != "Qualified"
+
+
+@pytest.mark.asyncio
+async def test_field_mapping_no_person_as_show_no_invented_company(async_client):
+    """Requirement 1 & 6: Person name is never shown as Podcast Show; missing company is None (never invented)."""
+    db = SessionLocal()
+    try:
+        task = ResearchTask(
+            user_instruction="Search real estate podcasts",
+            search_keyword="Real Estate Podcast",
+            task_status="running",
+            progress=10,
+        )
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+
+        candidate = {
+            "post_url": "https://www.youtube.com/watch?v=maptest123",
+            "post_caption": "Real Estate Investing Podcast Episode 14 hosted by Jordan Keller. Contact jordan@kellerdemo.example",
+            "posting_account": "Jordan Keller",
+            "posting_account_url": "https://www.youtube.com/@jordankeller",
+            "video_url": "https://www.youtube.com/watch?v=maptest123",
+            "has_video_element": True,
+            "published_label": "YouTube",
+            "keywords_matched": ["Real Estate Podcast", "podcast"],
+            "external_urls": ["https://www.youtube.com/watch?v=maptest123"],
+            "comments": [],
+            "youtube_channel_url": "https://www.youtube.com/@jordankeller",
+            "podcast_name": "Jordan Keller",  # Channel named after host person
+            "episode_title": "Real Estate Investing Podcast Episode 14",
+        }
+
+        res = await workflow_manager.process_single_post(
+            db=db,
+            task_id=task.id,
+            post_data=candidate,
+            quality_threshold=65,
+            allow_live_browser=False,
+            agency_id="default",
+            keyword="Real Estate Podcast",
+        )
+        assert res["host_name"] == "Jordan Keller"
+        assert res["email"] == "jordan@kellerdemo.example"
+
+        leads = query_research_leads(db, research_task_id=task.id, agency_id="default")
+        assert len(leads) == 1
+        row = leads[0]
+        # Podcast Show must NOT be bare person name 'Jordan Keller'
+        assert row["podcast_name"] != "Jordan Keller"
+        assert "podcast" in row["podcast_name"].lower()
+        assert row["host_full_name"] == "Jordan Keller"
+        # No company was present -> MUST NOT invent 'Jordan Keller Media'
+        assert row["host_company"] is None
+        assert row["business_email"] == "jordan@kellerdemo.example"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_continuous_streaming_concurrent_tasks_manual_stop_and_exports(async_client):
+    """Tests 1..10: Live progressive updates, continuous beyond max_posts, concurrent tasks, per-task Stop, persistence, & exports."""
+    cycle_counter = {"re": 0, "ai": 0}
+
+    async def fake_yt_search(query: str, max_results: int = 16, sort_by: str = "relevance"):
+        await asyncio.sleep(0.05)
+        if "ai" in query.lower():
+            cycle_counter["ai"] += 1
+            idx = cycle_counter["ai"]
+            return [
+                {
+                    "title": f"AI Builders Podcast Episode {idx} hosted by Elena Rostova (elena{idx}@aidev.example)",
+                    "video_url": f"https://www.youtube.com/watch?v=ai_vid_{idx}",
+                    "channel_name": f"AI Builders Podcast {idx}",
+                    "channel_url": f"https://www.youtube.com/@aibuilders{idx}",
+                    "description": f"Hosted by Elena Rostova at Apex AI Labs. Podcast interview #{idx}.",
+                    "is_channel": False,
+                }
+            ]
+        cycle_counter["re"] += 1
+        idx = cycle_counter["re"]
+        return [
+            {
+                "title": f"US Commercial Property Podcast Ep {idx} hosted by David Sterling (david{idx}@sterlingcre.example)",
+                "video_url": f"https://www.youtube.com/watch?v=re_vid_{idx}",
+                "channel_name": f"US Commercial Property Podcast {idx}",
+                "channel_url": f"https://www.youtube.com/@uscre{idx}",
+                "description": f"Hosted by David Sterling, Founder at Sterling Capital Partners. Real estate podcast #{idx}.",
+                "is_channel": False,
+            }
+        ]
+
+    async def fake_itunes(query: str, max_results: int = 12, country: str = "US", offset: int = 0):
+        return []
+
+    async def fake_tavily(query: str, max_results: int = 5, include_domains=None, exclude_domains=None):
+        return []
+
+    with (
+        patch("app.services.page_extractor.search_youtube_http", side_effect=fake_yt_search),
+        patch("app.services.page_extractor.search_itunes_podcasts", side_effect=fake_itunes),
+        patch("app.services.tavily_search.search_tavily", side_effect=fake_tavily),
+    ):
+        # Listen on live SSE event bus
+        q = workflow_manager.events.subscribe()
+        observed_stages: list[str] = []
+
+        # 1. Start Task 1 (Real Estate Podcast) with small max_posts=2 to verify it continues past 2
+        start_re = await async_client.post(
+            "/api/v1/agent/start",
+            json={
+                "instruction": "Find US Real Estate Podcasts",
+                "search_keyword": "Real Estate Podcast",
+                "max_posts": 2,
+                "use_browser": False,
+            },
+        )
+        assert start_re.status_code == 200
+        re_task_id = start_re.json()["id"]
+
+        # 9. Simultaneously start Task 2 (AI Podcast)
+        start_ai = await async_client.post(
+            "/api/v1/agent/start",
+            json={
+                "instruction": "Find AI Podcasts",
+                "search_keyword": "AI Podcast",
+                "max_posts": 2,
+                "use_browser": False,
+            },
+        )
+        assert start_ai.status_code == 200
+        ai_task_id = start_ai.json()["id"]
+
+        try:
+            # Wait until Task 1 discovers > 2 leads (proving it runs continuously beyond max_posts=2)
+            # and Task 2 discovers >= 1 lead
+            re_leads = []
+            ai_leads = []
+            for _ in range(45):
+                while not q.empty():
+                    ev = q.get_nowait()
+                    if ev.get("task_id") == re_task_id and ev.get("lead_stage"):
+                        observed_stages.append(ev["lead_stage"])
+
+                st_re = await async_client.get(f"/api/v1/agent/status?task_id={re_task_id}")
+                st_ai = await async_client.get(f"/api/v1/agent/status?task_id={ai_task_id}")
+                assert st_re.status_code == 200
+                assert st_ai.status_code == 200
+                re_leads = st_re.json()["recent_leads"]
+                ai_leads = st_ai.json()["recent_leads"]
+                if len(re_leads) >= 3 and len(ai_leads) >= 1:
+                    break
+                await asyncio.sleep(0.35)
+
+            assert len(re_leads) >= 3, f"Expected >2 leads continuously, got {len(re_leads)}"
+            assert len(ai_leads) >= 1, f"Expected concurrent Task 2 leads, got {len(ai_leads)}"
+            assert "Discovered" in observed_stages
+            assert any(s in observed_stages for s in ("Host Identified", "Qualified", "Researching"))
+
+            # 6. Click Stop Research ONLY on Task 1 and verify Task 2 stays running!
+            stop_re = await async_client.post(f"/api/v1/agent/stop?task_id={re_task_id}")
+            assert stop_re.status_code == 200
+            assert stop_re.json()["stopped"] is True
+
+            await asyncio.sleep(0.3)
+            re_after_stop = await async_client.get(f"/api/v1/agent/status?task_id={re_task_id}")
+            ai_after_re_stop = await async_client.get(f"/api/v1/agent/status?task_id={ai_task_id}")
+            assert re_after_stop.json()["active_task"]["task_status"] == "stopped"
+            assert ai_after_re_stop.json()["active_task"]["task_status"] == "running"
+
+            # Verify Task 1 stopped advancing cycles while leads remained in DB
+            count_at_stop = len(re_after_stop.json()["recent_leads"])
+            assert count_at_stop >= 3
+            cycles_at_stop = cycle_counter["re"]
+            await asyncio.sleep(0.6)
+            assert cycle_counter["re"] == cycles_at_stop
+
+            # Stop Task 2 cleanly
+            stop_ai = await async_client.post(f"/api/v1/agent/stop?task_id={ai_task_id}")
+            assert stop_ai.status_code == 200
+            await asyncio.sleep(0.3)
+
+            # 8. Simulate page refresh: invalidate cache and query status again
+            from app.api.v1.agent import invalidate_agent_cache
+            invalidate_agent_cache("default")
+            refreshed = await async_client.get(f"/api/v1/agent/status?task_id={re_task_id}")
+            assert refreshed.status_code == 200
+            assert len(refreshed.json()["recent_leads"]) == count_at_stop
+            assert refreshed.json()["active_task"]["task_status"] == "stopped"
+
+            # 10. Verify Excel & CSV exports contain strictly task-specific leads
+            xlsx_re = await async_client.get(f"/api/v1/export/excel?research_task_id={re_task_id}")
+            assert xlsx_re.status_code == 200
+            assert int(xlsx_re.headers["X-Export-Record-Count"]) == count_at_stop
+            wb = load_workbook(BytesIO(xlsx_re.content))
+            ws = wb["All Leads"]
+            assert ws.max_row == count_at_stop + 1
+
+            csv_ai = await async_client.get(f"/api/v1/export/csv?research_task_id={ai_task_id}")
+            assert csv_ai.status_code == 200
+            assert int(csv_ai.headers["X-Export-Record-Count"]) >= 1
+            assert "AI Builders Podcast" in csv_ai.text
+            assert "US Commercial Property Podcast" not in csv_ai.text
+        finally:
+            workflow_manager.events.unsubscribe(q)
+            await workflow_manager.stop_task(re_task_id)
+            await workflow_manager.stop_task(ai_task_id)

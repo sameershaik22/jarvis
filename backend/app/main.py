@@ -21,7 +21,7 @@ async def lifespan(_app: FastAPI):
         from app.db.models import ResearchTask
         from app.db.session import SessionLocal
         with SessionLocal() as db:
-            stale = db.query(ResearchTask).filter(ResearchTask.task_status == "running").all()
+            stale = db.query(ResearchTask).filter(ResearchTask.task_status.in_(["running", "pending", "paused"])).all()
             for t in stale:
                 t.task_status = "stopped"
                 t.current_stage = "stopped"

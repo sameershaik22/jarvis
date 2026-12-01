@@ -14,6 +14,7 @@ from app.db.models import (
     Podcast,
     QualityAssessment,
     ResearchTask,
+    ResearchTaskLead,
 )
 
 
@@ -65,6 +66,8 @@ def _build_lead_dict(
     company: Company | None,
     contact: Contact | None,
     search_keyword: str | None = None,
+    lead_stage: str | None = None,
+    override_task_id: int | None = None,
 ) -> dict[str, Any]:
     source_type = None
     source_url = None
@@ -123,8 +126,47 @@ def _build_lead_dict(
 
     kw_val = search_keyword or (post.keywords_matched[0] if (post and post.keywords_matched) else "General")
 
-    raw_pod = podcast.podcast_name if podcast else (post.posting_account if post else "Unresolved Podcast")
+    raw_pod = podcast.podcast_name if podcast else (post.posting_account if post else "Podcast Show")
     clean_pod_name = _clean_display_show_name(raw_pod, raw_url=raw_post_url)
+    # Never leave a bare person's name under Podcast Show if a show title or suffix is appropriate
+    from app.services.host_identifier import is_valid_person_name as _is_person_name
+    if _is_person_name(clean_pod_name) and not any(w in clean_pod_name.lower() for w in ("podcast", "show", "radio", "network")):
+        ep_t = (podcast.episode_title if podcast else None) or ""
+        import re as _re
+        m_show = _re.search(r"([A-Z][A-Za-z0-9&'\- ]{3,55}(?:Podcast|Show))", ep_t, _re.IGNORECASE)
+        if m_show and not _is_person_name(m_show.group(1)):
+            clean_pod_name = m_show.group(1).strip()
+        else:
+            clean_pod_name = f"{clean_pod_name} Podcast"
+
+    raw_comp = company.company_name if company else None
+    clean_company = None
+    if raw_comp and not raw_comp.strip().lower().startswith(("http://", "https://", "/")) and "www." not in raw_comp.lower():
+        # Filter out legacy auto-fabricated "<Host> Media" placeholders when no website/LinkedIn backs them
+        is_fabricated_media = bool(
+            valid_host_name
+            and raw_comp.strip().lower() == f"{valid_host_name.lower()} media"
+            and not (company and (company.website or company.linkedin_url))
+        )
+        if not is_fabricated_media:
+            clean_company = raw_comp.strip()
+
+    effective_stage = lead_stage
+    if not effective_stage:
+        if qa and qa.qualification_status == "Rejected":
+            effective_stage = "Rejected"
+        elif qa and qa.qualification_status == "Qualified":
+            effective_stage = "Qualified"
+        elif qa and qa.qualification_status == "Manual Review":
+            effective_stage = "Needs Review"
+        elif contact and contact.email:
+            effective_stage = "Email Found"
+        elif clean_company:
+            effective_stage = "Company Found"
+        elif valid_host_name:
+            effective_stage = "Host Identified"
+        else:
+            effective_stage = "Discovered"
 
     return {
         "lead_id": lead_id,
@@ -132,9 +174,10 @@ def _build_lead_dict(
         "linkedin_post_id": post.id if post else None,
         "podcast_id": podcast.id if podcast else None,
         "host_id": host.id if (host and valid_host_name) else None,
-        "company_id": company.id if company else None,
+        "company_id": company.id if (company and clean_company) else None,
         "contact_id": contact.id if contact else None,
-        "research_task_id": post.research_task_id if post else None,
+        "research_task_id": override_task_id if override_task_id is not None else (post.research_task_id if post else None),
+        "lead_stage": effective_stage,
         "podcast_name": clean_pod_name,
         "episode_title": podcast.episode_title if podcast else None,
         "linkedin_post_url": clean_linkedin_url,
@@ -149,19 +192,7 @@ def _build_lead_dict(
         "host_full_name": valid_host_name,
         "host_designation": host.designation if (host and valid_host_name) else None,
         "host_linkedin_url": host.linkedin_url if (host and valid_host_name) else None,
-        "host_company": (
-            company.company_name
-            if (company and company.company_name and not company.company_name.startswith("http"))
-            else (
-                f"{valid_host_name} Media"
-                if valid_host_name
-                else (
-                    f"{clean_pod_name} Media"
-                    if clean_pod_name and "podcast" not in clean_pod_name.lower() and "media" not in clean_pod_name.lower()
-                    else clean_pod_name
-                )
-            )
-        ),
+        "host_company": clean_company,
         "company_linkedin_url": company.linkedin_url if company else None,
         "company_website": company.website if company else (contact.official_website if contact else None),
         "company_location": company.location if company else None,
@@ -206,10 +237,35 @@ def query_research_leads(
     filter_incomplete: bool = False,
 ) -> list[dict[str, Any]]:
     """Query joined research lead records directly from PostgreSQL/SQLAlchemy."""
+    from sqlalchemy import or_
+
+    task_link_map: dict[int, ResearchTaskLead] = {}
+    try:
+        q_links = db.query(ResearchTaskLead).filter(ResearchTaskLead.agency_id == agency_id)
+        if research_task_id is not None:
+            q_links = q_links.filter(ResearchTaskLead.research_task_id == research_task_id)
+        else:
+            q_links = q_links.order_by(ResearchTaskLead.id.asc())
+        for lk in q_links.all():
+            task_link_map[lk.linkedin_post_id] = lk
+    except Exception:
+        task_link_map = {}
+
+    posts_query = db.query(LinkedinPost).filter(LinkedinPost.agency_id == agency_id)
+    if research_task_id is not None:
+        linked_post_ids = list(task_link_map.keys())
+        if linked_post_ids:
+            posts_query = posts_query.filter(
+                or_(
+                    LinkedinPost.research_task_id == research_task_id,
+                    LinkedinPost.id.in_(linked_post_ids),
+                )
+            )
+        else:
+            posts_query = posts_query.filter(LinkedinPost.research_task_id == research_task_id)
+
     posts = (
-        db.query(LinkedinPost)
-        .filter(LinkedinPost.agency_id == agency_id)
-        .options(
+        posts_query.options(
             joinedload(LinkedinPost.quality_assessment),
             joinedload(LinkedinPost.podcast)
             .joinedload(Podcast.host)
@@ -232,7 +288,6 @@ def query_research_leads(
 
     task_map: dict[int, str] = {}
     try:
-        from app.db.models import ResearchTask
         tasks = db.query(ResearchTask.id, ResearchTask.search_keyword).filter(ResearchTask.agency_id == agency_id).all()
         task_map = {t.id: t.search_keyword for t in tasks}
     except Exception:
@@ -258,7 +313,19 @@ def query_research_leads(
             with_email = [c for c in host.contacts if c.email]
             contact = with_email[0] if with_email else host.contacts[0]
 
-        lead = _build_lead_dict(podcast, post, qa, host, comp, contact, search_keyword=task_map.get(post.research_task_id) if post else None)
+        lk_obj = task_link_map.get(post.id)
+        eff_tid = research_task_id if (research_task_id is not None and lk_obj is not None) else (lk_obj.research_task_id if lk_obj else post.research_task_id)
+        lead = _build_lead_dict(
+            podcast,
+            post,
+            qa,
+            host,
+            comp,
+            contact,
+            search_keyword=task_map.get(eff_tid) if eff_tid else None,
+            lead_stage=lk_obj.lead_stage if lk_obj else None,
+            override_task_id=eff_tid,
+        )
         if filter_incomplete:
             has_host = bool(lead.get("host_full_name"))
             has_email = bool(lead.get("business_email"))

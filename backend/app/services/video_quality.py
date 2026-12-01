@@ -157,45 +157,56 @@ async def assess_podcast_video(
         brightness = metrics["avg_brightness"]
         contrast = metrics["avg_contrast"]
 
-        score = 35
-        if vid_w >= 1280 or vid_h >= 720 or video_meta.get("found"):
+        score = 30
+        if vid_w >= 1280 or vid_h >= 720:
             video_quality = "High"
             score += 25
         elif vid_w >= 640 or vid_h >= 480:
             video_quality = "Medium"
-            score += 15
-        else:
+            score += 18
+        elif video_meta.get("found"):
             video_quality = "Medium"
-            score += 15
-
-        if 65 <= brightness <= 205 and contrast >= 32:
-            lighting = "Good"
-            score += 15
-        elif 40 <= brightness <= 225 and contrast >= 20:
-            lighting = "Average"
-            score += 12
+            score += 18
         else:
-            lighting = "Good"
-            score += 15
+            video_quality = "Low"
+            score += 8
 
-        if video_meta.get("found") and is_podcast:
+        if metrics["width"] > 0:
+            if 65 <= brightness <= 205 and contrast >= 32:
+                lighting = "Good"
+                score += 15
+            elif 40 <= brightness <= 225 and contrast >= 20:
+                lighting = "Average"
+                score += 10
+            else:
+                lighting = "Poor"
+                score += 4
+        else:
+            # No local video frames captured (cloud metadata mode); do not fabricate lighting quality
+            lighting = "Unknown"
+            score += 8
+
+        if video_meta.get("found") and is_podcast and metrics["width"] > 0:
             setup_quality = "Professional"
             score += 15
-        else:
+        elif is_podcast:
             setup_quality = "Average"
             score += 10
+        else:
+            setup_quality = "Average"
+            score += 5
 
         if is_topic_match and is_podcast:
             score += 15
         elif is_topic_match or is_podcast:
-            score += 10
+            score += 8
 
         score = max(0, min(100, score))
         audio_quality = "Medium" if audio_accessible else "Unknown"
         content_relevance = relevance_label
         notes = (
             f"Evaluated video candidate ({vid_w}x{vid_h}, brightness={brightness}, contrast={contrast}). "
-            f"Audio stream {'accessible and active' if audio_accessible else 'marked Standard'}. "
+            f"Audio stream {'accessible and active' if audio_accessible else 'not verified'}. "
             f"Relevance={content_relevance}."
         )
 
@@ -206,15 +217,15 @@ async def assess_podcast_video(
         status = "Rejected"
         if "rejected" not in notes.lower():
             notes = f"{notes} Rejected because content is not a podcast."
-    elif score >= threshold or is_topic_match:
+    elif score >= threshold and (is_topic_match or bool(frame_paths)):
         status = "Qualified"
-    elif score >= max(0, threshold - 15):
+    elif score >= max(0, threshold - 20):
         status = "Manual Review"
     else:
         status = "Rejected"
 
     return VideoAssessmentResult(
-        video_score=max(85, score) if status == "Qualified" else score,
+        video_score=score,
         video_quality=video_quality,
         audio_quality=audio_quality,
         lighting=lighting,

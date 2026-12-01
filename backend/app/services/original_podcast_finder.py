@@ -62,6 +62,48 @@ def _extract_distinctive_phrase(caption: str) -> str:
     return " ".join(words[:10])
 
 
+def normalize_podcast_show_name(
+    raw_podcast_name: str | None,
+    caption: str = "",
+    episode_title: str | None = None,
+    posting_account: str = "",
+    ai_podcast_name: str | None = None,
+) -> str:
+    """Resolve a clean podcast show title, never leaving a raw URL or bare host person name as the show."""
+    from app.services.host_identifier import is_valid_person_name
+    from app.services.research_query import _clean_display_show_name
+
+    # If raw_podcast_name is a raw URL or slug, turn it into a readable show title
+    if raw_podcast_name and (
+        raw_podcast_name.strip().startswith(("http://", "https://", "/"))
+        or "www." in raw_podcast_name.lower()
+    ):
+        raw_podcast_name = _clean_display_show_name(raw_podcast_name)
+
+    candidate = (raw_podcast_name or "").strip()
+
+    # Check if candidate is actually a human person's name (e.g. YouTube creator channel 'Nikhil Kamath')
+    if candidate and is_valid_person_name(candidate):
+        # 1. Prefer an explicit podcast show name extracted by AI or caption/episode title
+        if ai_podcast_name and not is_valid_person_name(ai_podcast_name):
+            return ai_podcast_name.strip()
+        caption_guess = _extract_podcast_name_guess(f"{episode_title or ''}\n{caption}", "")
+        if caption_guess and caption_guess.lower() != "podcast" and not is_valid_person_name(caption_guess):
+            return caption_guess
+        return f"{candidate} Podcast"
+
+    if candidate and candidate.lower() not in ("podcast", "unresolved podcast", "general"):
+        return candidate
+
+    if ai_podcast_name and ai_podcast_name.strip():
+        return ai_podcast_name.strip()
+
+    guess = _extract_podcast_name_guess(f"{episode_title or ''}\n{caption}", posting_account)
+    if is_valid_person_name(guess):
+        return f"{guess} Podcast"
+    return guess
+
+
 async def find_original_podcast(
     post_data: dict[str, Any],
     ai_entities: dict[str, Any] | None = None,
@@ -80,12 +122,14 @@ async def find_original_podcast(
     posting_account = post_data.get("posting_account", "") or ""
     external_urls = post_data.get("external_urls", []) or []
 
-    podcast_name = (
-        post_data.get("podcast_name")
-        or (ai_entities or {}).get("podcast_name")
-        or _extract_podcast_name_guess(caption, posting_account)
-    )
     episode_title = post_data.get("episode_title") or (ai_entities or {}).get("episode_title") or _extract_episode_title_guess(caption)
+    podcast_name = normalize_podcast_show_name(
+        post_data.get("podcast_name"),
+        caption=caption,
+        episode_title=episode_title,
+        posting_account=posting_account,
+        ai_podcast_name=(ai_entities or {}).get("podcast_name"),
+    )
 
     links_in_caption = classify_external_links(external_urls)
     evidence_urls: list[str] = []

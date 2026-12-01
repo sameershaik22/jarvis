@@ -16,6 +16,7 @@ from app.db.models import (
     Podcast,
     QualityAssessment,
     ResearchEvidence,
+    ResearchTaskLead,
 )
 from app.services.page_extractor import canonicalize_url
 
@@ -76,7 +77,6 @@ def upsert_linkedin_post(
         .first()
     )
     if existing:
-        existing.research_task_id = research_task_id
         if post_data.get("post_caption") and len(post_data["post_caption"]) > len(existing.post_caption or ""):
             existing.post_caption = post_data["post_caption"]
         if post_data.get("video_url") and not existing.video_url:
@@ -102,6 +102,43 @@ def upsert_linkedin_post(
     db.add(post)
     db.flush()
     return post, True
+
+
+def upsert_task_lead(
+    db: Session,
+    research_task_id: int,
+    linkedin_post_id: int,
+    podcast_id: int | None = None,
+    lead_stage: str | None = None,
+    agency_id: str = "default",
+) -> ResearchTaskLead:
+    """Associate a discovered post/podcast with a specific research task without stealing ownership from other tasks."""
+    existing = (
+        db.query(ResearchTaskLead)
+        .filter(
+            ResearchTaskLead.research_task_id == research_task_id,
+            ResearchTaskLead.linkedin_post_id == linkedin_post_id,
+        )
+        .first()
+    )
+    if existing:
+        if podcast_id is not None:
+            existing.podcast_id = podcast_id
+        if lead_stage:
+            existing.lead_stage = lead_stage
+        db.flush()
+        return existing
+
+    link = ResearchTaskLead(
+        agency_id=agency_id,
+        research_task_id=research_task_id,
+        linkedin_post_id=linkedin_post_id,
+        podcast_id=podcast_id,
+        lead_stage=lead_stage or "Discovered",
+    )
+    db.add(link)
+    db.flush()
+    return link
 
 
 def upsert_quality_assessment(

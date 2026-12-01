@@ -14,6 +14,7 @@ class LeadRecordOut(BaseModel):
     company_id: int | None = None
     contact_id: int | None = None
     research_task_id: int | None = None
+    lead_stage: str | None = None
 
     podcast_name: str
     episode_title: str | None = None

@@ -72,6 +72,7 @@ class AgentStatusResponse(BaseModel):
     current_website: str | None = None
     latest_screenshot_url: str | None = None
     active_task: AgentTaskSummary | None = None
+    active_tasks: list[AgentTaskSummary] = Field(default_factory=list)
     recent_logs: list[AgentActivityLogOut] = Field(default_factory=list)
     messages: list[AgentMessageOut] = Field(default_factory=list)
     recent_leads: list[dict[str, Any]] = Field(default_factory=list)

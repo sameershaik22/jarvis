@@ -51,6 +51,9 @@ class ResearchTask(Base):
     activity_logs: Mapped[list["AgentActivityLog"]] = relationship(
         "AgentActivityLog", back_populates="research_task", cascade="all, delete-orphan"
     )
+    task_leads: Mapped[list["ResearchTaskLead"]] = relationship(
+        "ResearchTaskLead", back_populates="research_task", cascade="all, delete-orphan"
+    )
 
 
 class LinkedinPost(Base):
@@ -349,3 +352,31 @@ class AppSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
+
+
+class ResearchTaskLead(Base):
+    __tablename__ = "research_task_leads"
+    __table_args__ = (
+        UniqueConstraint("research_task_id", "linkedin_post_id", name="uq_task_leads_task_post"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    agency_id: Mapped[str] = mapped_column(String(64), default="default", index=True, nullable=False)
+    research_task_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("research_tasks.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    linkedin_post_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("linkedin_posts.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    podcast_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("podcasts.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    lead_stage: Mapped[str] = mapped_column(String(64), default="Discovered", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    research_task: Mapped["ResearchTask"] = relationship("ResearchTask", back_populates="task_leads")
+    linkedin_post: Mapped["LinkedinPost"] = relationship("LinkedinPost")
+    podcast: Mapped["Podcast | None"] = relationship("Podcast")

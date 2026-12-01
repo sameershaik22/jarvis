@@ -28,6 +28,8 @@ import { ExportControls } from "@/components/ExportControls";
 
 interface LeadItem {
   lead_id: number;
+  research_task_id?: number | null;
+  lead_stage?: string | null;
   podcast_name: string;
   episode_title?: string | null;
   host_full_name?: string | null;
@@ -82,6 +84,15 @@ interface AgentStatus {
     current_url: string | null;
     progress: number;
   } | null;
+  active_tasks?: {
+    id: number;
+    user_instruction: string;
+    search_keyword: string;
+    task_status: string;
+    current_stage: string;
+    current_url: string | null;
+    progress: number;
+  }[];
   recent_logs: {
     id: number;
     level: string;
@@ -109,6 +120,10 @@ interface AgentStatus {
     emails_discovered: number;
     verified_contacts: number;
     pending_manual_reviews: number;
+    task_discovered_count?: number;
+    task_qualified_count?: number;
+    task_hosts_count?: number;
+    task_emails_count?: number;
   };
 }
 
@@ -187,16 +202,37 @@ export default function AgentWorkspacePage() {
   const [shotTick, setShotTick] = useState(0);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [pendingUserMsg, setPendingUserMsg] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<number | null>(() => {
+    if (typeof window !== "undefined") {
+      const saved = window.sessionStorage.getItem("jarvis_selected_task_id");
+      const parsed = saved ? parseInt(saved, 10) : NaN;
+      return isNaN(parsed) ? null : parsed;
+    }
+    return null;
+  });
 
   const inFlightRef = useRef(false);
   const lastShotRef = useRef(0);
   const chatContainerRef = useRef<HTMLDivElement>(null);
 
-  const loadStatus = useCallback(async () => {
+  const selectTask = useCallback((tid: number | null) => {
+    setSelectedTaskId(tid);
+    if (typeof window !== "undefined") {
+      if (tid !== null) {
+        window.sessionStorage.setItem("jarvis_selected_task_id", String(tid));
+      } else {
+        window.sessionStorage.removeItem("jarvis_selected_task_id");
+      }
+    }
+  }, []);
+
+  const loadStatus = useCallback(async (overrideTaskId?: number | null) => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     try {
-      const data = await apiFetch<AgentStatus>("/api/v1/agent/status");
+      const tid = overrideTaskId !== undefined ? overrideTaskId : selectedTaskId;
+      const qs = tid !== null ? `?task_id=${tid}` : "";
+      const data = await apiFetch<AgentStatus>(`/api/v1/agent/status${qs}`);
       setStatus(data);
       const now = Date.now();
       // Throttle live screenshot re-rendering to at most once every 3.5s to prevent browser UI lag
@@ -210,22 +246,22 @@ export default function AgentWorkspacePage() {
     } finally {
       inFlightRef.current = false;
     }
-  }, []);
+  }, [selectedTaskId]);
 
   useEffect(() => {
     loadStatus();
-    const timer = setInterval(loadStatus, 4000);
+    const pollMs = status?.agent_state === "running" ? 2000 : 4500;
+    const timer = setInterval(() => loadStatus(), pollMs);
     let es: EventSource | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const base = getApiBase();
       es = new EventSource(`${base}/api/v1/agent/events`);
       es.onmessage = () => {
-        // Debounce SSE updates so rapid log bursts trigger only 1 status poll
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
           loadStatus();
-        }, 1500);
+        }, 500);
       };
       es.onerror = () => {
         // Suppress noisy network errors during cold-start spin-ups
@@ -238,7 +274,7 @@ export default function AgentWorkspacePage() {
       if (debounceTimer) clearTimeout(debounceTimer);
       if (es) es.close();
     };
-  }, [loadStatus]);
+  }, [loadStatus, status?.agent_state]);
 
   useEffect(() => {
     if (chatContainerRef.current) {
@@ -253,11 +289,17 @@ export default function AgentWorkspacePage() {
     setPendingUserMsg(payload);
     if (!text) setCommand("");
     try {
-      await apiFetch("/api/v1/agent/command", {
+      const resp = await apiFetch<{ task?: { id: number } | null }>("/api/v1/agent/command", {
         method: "POST",
         body: JSON.stringify({ command: payload }),
       });
-      await loadStatus();
+      const newTid = resp?.task?.id ?? null;
+      if (newTid !== null) {
+        selectTask(newTid);
+        await loadStatus(newTid);
+      } else {
+        await loadStatus();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed sending command");
     } finally {
@@ -266,10 +308,11 @@ export default function AgentWorkspacePage() {
     }
   }
 
-  async function triggerControl(action: "pause" | "resume" | "stop") {
+  async function triggerControl(action: "pause" | "resume" | "stop", targetTaskId?: number | null) {
     setBusy(true);
     try {
-      await apiFetch(`/api/v1/agent/${action}`, { method: "POST" });
+      const qs = targetTaskId ? `?task_id=${targetTaskId}` : "";
+      await apiFetch(`/api/v1/agent/${action}${qs}`, { method: "POST" });
       await loadStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Control failed");
@@ -279,11 +322,15 @@ export default function AgentWorkspacePage() {
   }
 
   const task = status?.active_task;
+  const activeTasksList = status?.active_tasks || (task ? [task] : []);
+  const isSelectedTaskRunning = task?.task_status === "running";
+  const isSelectedTaskPaused = task?.task_status === "paused";
   const stats = status?.stats;
   const rawLeads = status?.recent_leads || [];
   const recentLeads = rawLeads.filter(
     (r) => r.podcast_name || r.host_full_name || r.business_email
   );
+  const qualifiedCount = recentLeads.filter((r) => r.qualification_status === "Qualified").length;
 
   return (
     <div className="space-y-6 pb-12">
@@ -300,10 +347,10 @@ export default function AgentWorkspacePage() {
         </div>
 
         <div className="flex items-center gap-2">
-          <StatusBadge status={status?.agent_state || "idle"} />
+          <StatusBadge status={task?.task_status || status?.agent_state || "idle"} />
           <button
             type="button"
-            disabled={busy || status?.agent_state === "running"}
+            disabled={busy}
             onClick={() => {
               const typedQuery = command.trim();
               if (typedQuery) {
@@ -320,27 +367,27 @@ export default function AgentWorkspacePage() {
           </button>
           <button
             type="button"
-            disabled={busy || status?.agent_state !== "running"}
-            onClick={() => triggerControl("pause")}
+            disabled={busy || !isSelectedTaskRunning}
+            onClick={() => triggerControl("pause", task?.id)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 text-sm font-medium cursor-pointer transition-all"
           >
             <Pause className="w-4 h-4" /> Pause
           </button>
           <button
             type="button"
-            disabled={busy || status?.agent_state !== "paused"}
-            onClick={() => triggerControl("resume")}
+            disabled={busy || !isSelectedTaskPaused}
+            onClick={() => triggerControl("resume", task?.id)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 text-sm font-medium cursor-pointer transition-all"
           >
             <RotateCcw className="w-4 h-4" /> Resume
           </button>
           <button
             type="button"
-            disabled={busy || status?.agent_state === "idle"}
-            onClick={() => triggerControl("stop")}
+            disabled={busy || (!isSelectedTaskRunning && !isSelectedTaskPaused && status?.agent_state === "idle")}
+            onClick={() => triggerControl("stop", task?.id)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-900/70 hover:bg-rose-800 disabled:opacity-40 border border-rose-700/60 text-rose-100 text-sm font-medium cursor-pointer transition-all"
           >
-            <Square className="w-4 h-4 fill-rose-200" /> Stop
+            <Square className="w-4 h-4 fill-rose-200" /> Stop Research
           </button>
         </div>
       </div>
@@ -431,23 +478,23 @@ export default function AgentWorkspacePage() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-4 space-y-2">
           <div className="text-xs uppercase tracking-wider text-slate-400">Continuous Task Status</div>
-          <div className="flex items-center justify-between">
-            <span className="font-semibold text-white truncate max-w-[280px]">
-              {status?.agent_state === "running" && task
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-white truncate max-w-[260px]">
+              {task
                 ? `#${task.id} — ${task.search_keyword}`
                 : "Standby — ready for instruction"}
             </span>
-            <StatusBadge status={status?.agent_state || "idle"} />
+            <StatusBadge status={task?.task_status || status?.agent_state || "idle"} />
           </div>
           <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
             <div
               className="h-full bg-cyan-500 transition-all duration-300"
-              style={{ width: `${status?.agent_state === "running" ? (task?.progress ?? 0) : 0}%` }}
+              style={{ width: `${isSelectedTaskRunning ? (task?.progress ?? 0) : task?.task_status === "completed" ? 100 : (task?.progress ?? 0)}%` }}
             />
           </div>
           <div className="text-xs text-slate-400 flex items-center justify-between">
-            <span>Stage: <strong className="text-slate-200">{status?.agent_state === "running" ? (task?.current_stage || "running") : "idle"}</strong></span>
-            <span>{status?.agent_state === "running" ? (task?.progress ?? 0) : 0}%</span>
+            <span>Stage: <strong className="text-slate-200">{task?.current_stage || "idle"}</strong></span>
+            <span>{task?.progress ?? 0}%</span>
           </div>
         </div>
 
@@ -693,17 +740,75 @@ export default function AgentWorkspacePage() {
         </div>
       </div>
 
+      {/* Active & Recent Tasks Selector with Individual Stop Research Controls */}
+      {activeTasksList.length > 0 && (
+        <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs uppercase tracking-wider text-slate-400 font-semibold">
+              Research Tasks ({activeTasksList.filter((t) => t.task_status === "running").length} running)
+            </span>
+            <span className="text-[11px] text-slate-500">Click any task to monitor its live leads &bull; Stop tasks independently</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {activeTasksList.map((t) => {
+              const isSelected = task?.id === t.id;
+              const isRun = t.task_status === "running" || t.task_status === "paused";
+              return (
+                <div
+                  key={t.id}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs transition-all ${
+                    isSelected
+                      ? "bg-cyan-950/60 border-cyan-600/70 text-white"
+                      : "bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      selectTask(t.id);
+                      loadStatus(t.id);
+                    }}
+                    className="flex items-center gap-2 cursor-pointer text-left"
+                  >
+                    <span className="font-mono text-cyan-400 font-semibold">#{t.id}</span>
+                    <span className="max-w-[180px] truncate font-medium">{t.search_keyword}</span>
+                    <StatusBadge status={t.task_status} />
+                  </button>
+                  {isRun && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        triggerControl("stop", t.id);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-900/80 hover:bg-rose-800 border border-rose-700/70 text-rose-100 text-[11px] font-medium cursor-pointer transition-colors"
+                      title={`Stop Task #${t.id}`}
+                    >
+                      <Square className="w-2.5 h-2.5 fill-rose-200" /> Stop Research
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Discovered Leads Table (Populates in Real Time) */}
       <div className="rounded-xl bg-slate-900/80 border border-slate-800 overflow-hidden">
         <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-semibold text-white text-base">
               Discovered {task?.search_keyword ? task.search_keyword : "Podcast"} Leads
             </h2>
             <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-cyan-950 text-cyan-300 border border-cyan-800/60">
-              {recentLeads.length} leads
+              {recentLeads.length} discovered
             </span>
-            {status?.agent_state === "running" && (
+            <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-950 text-emerald-300 border border-emerald-800/60">
+              {qualifiedCount} qualified
+            </span>
+            {isSelectedTaskRunning && (
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-950/80 text-emerald-400 border border-emerald-700/50">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 Live research active
@@ -711,6 +816,16 @@ export default function AgentWorkspacePage() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            {isSelectedTaskRunning && task?.id && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => triggerControl("stop", task.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-900/80 hover:bg-rose-800 disabled:opacity-40 border border-rose-700/70 text-rose-100 text-xs font-medium cursor-pointer transition-all"
+              >
+                <Square className="w-3 h-3 fill-rose-200" /> Stop Research
+              </button>
+            )}
             <ExportControls
               label="Export Leads"
               filters={task?.id ? { research_task_id: task.id } : {}}
@@ -718,11 +833,11 @@ export default function AgentWorkspacePage() {
           </div>
         </div>
 
-        {status?.agent_state === "running" && recentLeads.length > 0 && (
+        {isSelectedTaskRunning && recentLeads.length > 0 && (
           <div className="px-4 py-2 bg-cyan-950/40 border-b border-cyan-800/30 flex items-center justify-between text-xs text-cyan-300">
             <div className="flex items-center gap-2">
               <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
-              <span>Researching YouTube &amp; LinkedIn for <strong>&apos;{task?.search_keyword || "podcasts"}&apos;</strong>. New leads appear here automatically.</span>
+              <span>Researching YouTube &amp; LinkedIn for <strong>&apos;{task?.search_keyword || "podcasts"}&apos;</strong>. New leads stream here one-by-one and update progressively.</span>
             </div>
           </div>
         )}
@@ -745,7 +860,7 @@ export default function AgentWorkspacePage() {
               {recentLeads.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-8 text-center text-slate-400">
-                    {status?.agent_state === "running" ? (
+                    {isSelectedTaskRunning ? (
                       <div className="flex flex-col items-center justify-center gap-2 py-4">
                         <div className="w-6 h-6 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
                         <p className="text-sm font-medium text-cyan-300">
@@ -766,7 +881,18 @@ export default function AgentWorkspacePage() {
                   </td>
                 </tr>
               ) : (
-                recentLeads.map((r) => (
+                recentLeads.map((r) => {
+                  const isRowPending =
+                    isSelectedTaskRunning &&
+                    ["Discovered", "Researching", "Host Identified", "Company Found"].includes(
+                      r.lead_stage || ""
+                    );
+                  const pendingOrNotFound = isRowPending ? (
+                    <span className="text-xs text-amber-400/80 italic">Pending</span>
+                  ) : (
+                    <span className="text-xs text-slate-500 italic">Not Found</span>
+                  );
+                  return (
                   <tr key={r.lead_id} className="hover:bg-slate-800/40 transition-colors">
                     <td className="px-4 py-3 font-medium text-white max-w-[200px] truncate">
                       {r.podcast_name}
@@ -777,24 +903,22 @@ export default function AgentWorkspacePage() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-slate-200">
-                      {r.host_full_name || <span className="text-slate-500 italic">Pending ID</span>}
+                      {r.host_full_name || pendingOrNotFound}
                     </td>
                     <td className="px-4 py-3 text-slate-300">
-                      {r.host_company || <span className="text-slate-500">—</span>}
+                      {r.host_company || pendingOrNotFound}
                     </td>
                     <td className="px-4 py-3">
                       {r.business_email ? (
                         <span className="font-mono text-xs text-emerald-300 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/50">
                           {r.business_email}
                         </span>
-                      ) : status?.agent_state === "running" ? (
-                        <span className="text-xs text-amber-400/80 italic">Searching...</span>
                       ) : (
-                        <span className="text-xs text-slate-500 italic">Not publicly listed</span>
+                        pendingOrNotFound
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      <StatusBadge status={r.qualification_status} />
+                      <StatusBadge status={r.qualification_status || "Pending"} />
                       {r.video_quality_score !== null && r.video_quality_score !== undefined && (
                         <span className="ml-1.5 text-xs text-slate-400 font-mono">
                           {r.video_quality_score}/100
@@ -802,7 +926,14 @@ export default function AgentWorkspacePage() {
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      <StatusBadge status={r.identity_verification_status} />
+                      <div className="flex flex-col gap-1 items-start">
+                        <StatusBadge status={r.lead_stage || r.identity_verification_status} />
+                        {r.lead_stage && r.identity_verification_status && r.identity_verification_status !== "Unverified" && r.lead_stage !== r.identity_verification_status && (
+                          <span className="text-[10px] text-slate-400">
+                            ID: {r.identity_verification_status}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <span className="inline-flex items-center gap-1 text-xs text-slate-400">
@@ -848,7 +979,8 @@ export default function AgentWorkspacePage() {
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

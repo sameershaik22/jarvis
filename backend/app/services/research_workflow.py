@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,11 +20,12 @@ from app.services.company_researcher import research_host_company
 from app.services.contact_discovery import discover_host_contacts
 from app.services.host_identifier import identify_podcast_host
 from app.services.identity_verifier import verify_host_and_contact
-from app.services.original_podcast_finder import find_original_podcast
+from app.services.original_podcast_finder import find_original_podcast, normalize_podcast_show_name
 from app.services.research_query import compute_dashboard_statistics
 from app.services.page_extractor import (
     build_linkedin_video_search_url,
     build_youtube_search_url,
+    canonicalize_url,
     parse_linkedin_posts_from_html,
     parse_youtube_search_results_from_html,
 )
@@ -36,6 +38,7 @@ from app.services.persistence import (
     upsert_person_company_role,
     upsert_podcast,
     upsert_quality_assessment,
+    upsert_task_lead,
 )
 from app.services.video_quality import assess_podcast_video
 
@@ -140,6 +143,22 @@ def generate_search_keyword_variations(primary_keyword: str) -> list[str]:
                     results.append(v)
 
     return results[:30]
+
+
+def get_cycle_keyword(primary_keyword: str, variations: list[str], cycle_index: int) -> str:
+    """Return a fresh search variation for continuous research beyond initial fixed variations."""
+    if cycle_index < len(variations):
+        return variations[cycle_index]
+    import re
+    clean_base = re.sub(r"\b(in\s+us|in\s+usa|us\s+based|in\s+uk|in\s+canada|in\s+india|in\s+europe)\b", "", primary_keyword or "Real Estate Podcast", flags=re.IGNORECASE).strip()
+    clean_base = re.sub(r"\b(podcasts?|poadcasts?|shows?)\b", "", clean_base, flags=re.IGNORECASE).strip() or "Real Estate"
+    modifiers = [
+        "New York", "California", "Texas", "Florida", "Chicago", "Miami", "Austin", "Dallas",
+        "Atlanta", "Boston", "Seattle", "Phoenix", "Denver", "Founders", "Investors", "Executives",
+        "Independent", "Weekly Show", "Host Roundtable", "Video Series", "Insider", "Network",
+    ]
+    mod = modifiers[(cycle_index - len(variations)) % len(modifiers)]
+    return f"{clean_base} {mod} Podcast"
 
 
 @dataclass
@@ -451,20 +470,40 @@ class ResearchWorkflowManager:
     async def stop_task(self, task_id: int | None = None) -> bool:
         if task_id is not None:
             ctx = self._active_tasks.get(task_id)
+            agency_id = "default"
             if ctx:
+                agency_id = ctx.agency_id
                 ctx.stop_requested = True
                 ctx.status = "stopped"
                 ctx.resume_event.set()
-                db = SessionLocal()
-                try:
-                    t = db.query(ResearchTask).filter(ResearchTask.id == task_id).first()
-                    if t:
+                if ctx.bg_task and not ctx.bg_task.done():
+                    ctx.bg_task.cancel()
+
+            db = SessionLocal()
+            updated_db = False
+            try:
+                t = db.query(ResearchTask).filter(ResearchTask.id == task_id).first()
+                if t:
+                    agency_id = t.agency_id
+                    if t.task_status in ("running", "paused", "pending") or ctx is not None:
                         t.task_status = "stopped"
+                        t.current_stage = "stopped"
                         t.completed_at = datetime.now(timezone.utc)
                         db.commit()
-                finally:
-                    db.close()
+                        updated_db = True
+            finally:
+                db.close()
+
+            if ctx is not None or updated_db:
                 await self._log(task_id, "stopped", "stop", f"Task #{task_id} stopped by user.")
+                if not any(t.status == "running" for t in self._active_tasks.values()):
+                    self._agent_state = "idle"
+                try:
+                    from app.api.v1.agent import invalidate_agent_cache
+                    invalidate_agent_cache(agency_id)
+                except Exception:
+                    pass
+                await self.events.publish({"type": "task_stopped", "task_id": task_id})
                 return True
             return False
 
@@ -475,19 +514,31 @@ class ResearchWorkflowManager:
             ctx.stop_requested = True
             ctx.status = "stopped"
             ctx.resume_event.set()
+            if ctx.bg_task and not ctx.bg_task.done():
+                ctx.bg_task.cancel()
             stopped_any = True
             db = SessionLocal()
             try:
                 t = db.query(ResearchTask).filter(ResearchTask.id == tid).first()
                 if t:
                     t.task_status = "stopped"
+                    t.current_stage = "stopped"
                     t.completed_at = datetime.now(timezone.utc)
                     db.commit()
             finally:
                 db.close()
             await self._log(tid, "stopped", "stop", f"Task #{tid} stopped by user.")
+            await self.events.publish({"type": "task_stopped", "task_id": tid})
         self._agent_state = "idle"
         return stopped_any or (self._active_task_id is not None)
+
+    async def _publish_lead_event(self, event_type: str, task_id: int, agency_id: str, **extra: Any) -> None:
+        try:
+            from app.api.v1.agent import invalidate_agent_cache
+            invalidate_agent_cache(agency_id)
+        except Exception:
+            pass
+        await self.events.publish({"type": event_type, "task_id": task_id, **extra})
 
     async def process_single_post(
         self,
@@ -504,9 +555,15 @@ class ResearchWorkflowManager:
         stop_requested: bool = False,
         keyword: str | None = None,
     ) -> dict[str, Any]:
-        """Execute Modules 3 -> 8 for a single discovered podcast post."""
-        if self._stop_requested or stop_requested:
+        """Execute Modules 3 -> 8 progressively for a single discovered podcast post."""
+        ctx = self._active_tasks.get(task_id)
+
+        def is_stopped() -> bool:
+            return bool(stop_requested or (ctx.stop_requested if ctx else False) or (ctx is None and self._stop_requested))
+
+        if is_stopped():
             return {"status": "Stopped", "is_new": False}
+
         active_b = browser or self.browser
         post, is_new = upsert_linkedin_post(db, task_id, post_data, agency_id=agency_id)
         add_evidence(
@@ -520,7 +577,44 @@ class ResearchWorkflowManager:
             agency_id=agency_id,
         )
 
-        # Module 3 — Video Quality Assessment
+        # Stage 1 (Discovered): Persist initial podcast & task association right away so lead appears immediately
+        initial_pod_name = normalize_podcast_show_name(
+            post_data.get("podcast_name"),
+            caption=post.post_caption,
+            episode_title=post_data.get("episode_title"),
+            posting_account=post.posting_account,
+        )
+        initial_orig_url = post_data.get("video_url") or post_data.get("official_website") or post_data.get("post_url")
+        initial_podcast = upsert_podcast(
+            db=db,
+            linkedin_post_id=post.id,
+            host_id=None,
+            podcast_name=initial_pod_name,
+            episode_title=post_data.get("episode_title"),
+            original_podcast_url=initial_orig_url,
+            youtube_channel_name=post.posting_account,
+            youtube_channel_url=post_data.get("youtube_channel_url"),
+            discovery_method="stream_discovery",
+            confidence_score=40,
+            manual_review_required=True,
+            research_notes="Discovered podcast; queued for quality and host research.",
+            agency_id=agency_id,
+        )
+        upsert_task_lead(
+            db=db,
+            research_task_id=task_id,
+            linkedin_post_id=post.id,
+            podcast_id=initial_podcast.id,
+            lead_stage="Discovered",
+            agency_id=agency_id,
+        )
+        db.commit()
+        await self._publish_lead_event("lead_discovered", task_id, agency_id, podcast_id=initial_podcast.id, channel=initial_pod_name, lead_stage="Discovered")
+
+        if is_stopped():
+            return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
+
+        # Stage 2 (Module 3 — Video Quality Assessment)
         frames = frame_paths or []
         v_meta = video_meta or {"found": bool(post.video_url)}
         if allow_live_browser and not frames and post.post_url and getattr(active_b, "is_active", False):
@@ -557,53 +651,48 @@ class ResearchWorkflowManager:
             audio_inspected=qa_res.audio_inspected,
             agency_id=agency_id,
         )
-        db.commit()
 
-        # If video is rejected, do not proceed with entity and contact discovery
+        # If video is rejected, mark lead Rejected and stop prospecting this item
         if qa.qualification_status == "Rejected":
-            return {"post_id": post.id, "status": "Rejected", "is_new": is_new}
+            upsert_task_lead(
+                db=db,
+                research_task_id=task_id,
+                linkedin_post_id=post.id,
+                podcast_id=initial_podcast.id,
+                lead_stage="Rejected",
+                agency_id=agency_id,
+            )
+            db.commit()
+            await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="Rejected")
+            return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Rejected", "is_new": is_new}
 
-        # Phase 1 Immediate Save: persist discovered podcast right away so it streams live to the dashboard
-        initial_pod_name = (post_data.get("podcast_name") or post.posting_account or "Podcast Show").strip()
-        initial_orig_url = post_data.get("video_url") or post_data.get("official_website") or post_data.get("post_url")
-        initial_podcast = upsert_podcast(
+        upsert_task_lead(
             db=db,
+            research_task_id=task_id,
             linkedin_post_id=post.id,
-            host_id=None,
-            podcast_name=initial_pod_name,
-            episode_title=post_data.get("episode_title"),
-            original_podcast_url=initial_orig_url,
-            youtube_channel_name=post.posting_account,
-            youtube_channel_url=post_data.get("youtube_channel_url"),
-            discovery_method="stream_discovery",
-            confidence_score=65,
-            manual_review_required=True,
-            research_notes="Discovered lead streaming live; enriching host & business contacts.",
+            podcast_id=initial_podcast.id,
+            lead_stage="Researching",
             agency_id=agency_id,
         )
         db.commit()
-        try:
-            from app.api.v1.agent import invalidate_agent_cache
-            invalidate_agent_cache(agency_id)
-            await self.events.publish({"type": "lead_discovered", "task_id": task_id, "channel": initial_pod_name})
-        except Exception:
-            pass
+        await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="Researching")
 
-        # Extract podcast & host AI reasoning if OpenAI configured
+        if is_stopped():
+            return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
+
+        # Extract podcast & host AI reasoning if configured
         comments_text = "\n".join(post_data.get("comments") or [])
         ai_entities = await ai_planner.extract_podcast_and_host_entities(
             post.post_caption, post.posting_account, comments_text
         )
 
-        # Module 4 — Original Podcast Discovery
+        # Stage 3: Original Podcast Discovery + Host Identification
         orig_res = await find_original_podcast(
             post_data=post_data,
             ai_entities=ai_entities,
             browser=active_b if allow_live_browser else None,
             allow_live_search=allow_live_browser,
         )
-
-        # Module 5 — Host Identification (strictly Host only)
         host_res = await identify_podcast_host(
             post_data=post_data,
             podcast_name=orig_res.podcast_name,
@@ -611,7 +700,50 @@ class ResearchWorkflowManager:
             browser=active_b if allow_live_browser else None,
         )
 
-        # Module 6 — Host Company Research (no guest/marketing employee prospecting)
+        from app.services.host_identifier import is_valid_person_name
+        host_person = None
+        if host_res.host_name and is_valid_person_name(host_res.host_name, orig_res.podcast_name):
+            host_person = upsert_host_person(
+                db=db,
+                full_name=host_res.host_name,
+                linkedin_url=host_res.host_linkedin_url,
+                designation=host_res.host_role,
+                identity_status="Unverified",
+                confidence_score=host_res.confidence_score,
+                manual_review_required=host_res.manual_review_required,
+                notes=host_res.notes,
+                agency_id=agency_id,
+            )
+            podcast = upsert_podcast(
+                db=db,
+                linkedin_post_id=post.id,
+                host_id=host_person.id,
+                podcast_name=orig_res.podcast_name,
+                episode_title=orig_res.episode_title,
+                original_podcast_url=orig_res.original_podcast_url,
+                youtube_channel_name=orig_res.youtube_channel_name,
+                youtube_channel_url=orig_res.youtube_channel_url,
+                discovery_method=orig_res.discovery_method,
+                confidence_score=orig_res.confidence_score,
+                manual_review_required=orig_res.manual_review_required,
+                research_notes=orig_res.research_notes,
+                agency_id=agency_id,
+            )
+            upsert_task_lead(
+                db=db,
+                research_task_id=task_id,
+                linkedin_post_id=post.id,
+                podcast_id=podcast.id,
+                lead_stage="Host Identified",
+                agency_id=agency_id,
+            )
+            db.commit()
+            await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=podcast.id, lead_stage="Host Identified")
+
+        if is_stopped():
+            return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
+
+        # Stage 4: Host Company Research (never invent a company name when none is found)
         comp_res = await research_host_company(
             host_name=host_res.host_name,
             host_linkedin_url=host_res.host_linkedin_url,
@@ -621,7 +753,50 @@ class ResearchWorkflowManager:
             allow_live_browser=allow_live_browser,
         )
 
-        # Module 7 — Host Contact Discovery (LinkedIn -> YouTube About -> Website -> Apollo)
+        company_obj = None
+        effective_company_name = comp_res.company_name
+        if effective_company_name:
+            clean_c = effective_company_name.strip()
+            if clean_c.lower().startswith(("http://", "https://", "/")) or "www." in clean_c.lower():
+                effective_company_name = None
+        if effective_company_name:
+            company_obj = upsert_company(
+                db=db,
+                company_name=effective_company_name,
+                linkedin_url=comp_res.company_linkedin_url,
+                website=comp_res.official_website,
+                location=comp_res.company_location,
+                agency_id=agency_id,
+            )
+            for ev_url in comp_res.evidence_urls:
+                add_evidence(
+                    db, task_id, "company", company_obj.id, ev_url, "Company Research", comp_res.notes, agency_id=agency_id
+                )
+            if host_person:
+                upsert_person_company_role(
+                    db=db,
+                    person_id=host_person.id,
+                    company_id=company_obj.id,
+                    designation=comp_res.host_designation or host_res.host_role,
+                    relationship_status=comp_res.relationship_status,
+                    evidence_url=comp_res.company_linkedin_url or comp_res.host_linkedin_url,
+                    agency_id=agency_id,
+                )
+            upsert_task_lead(
+                db=db,
+                research_task_id=task_id,
+                linkedin_post_id=post.id,
+                podcast_id=initial_podcast.id,
+                lead_stage="Company Found",
+                agency_id=agency_id,
+            )
+            db.commit()
+            await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="Company Found")
+
+        if is_stopped():
+            return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
+
+        # Stage 5: Host Contact Discovery & Cross-Source Verification
         contacts_found = await discover_host_contacts(
             post_data=post_data,
             host_name=host_res.host_name,
@@ -633,7 +808,6 @@ class ResearchWorkflowManager:
             allow_live_browser=allow_live_browser,
         )
 
-        # Module 8 — Cross-source Identity Verification
         primary_contact = contacts_found[0] if contacts_found else None
         ver = verify_host_and_contact(
             host_name=host_res.host_name,
@@ -647,9 +821,6 @@ class ResearchWorkflowManager:
             host_confidence=host_res.confidence_score,
         )
 
-        # Persist normalized entities cleanly (strictly valid individual persons, not channel brands)
-        host_person = None
-        from app.services.host_identifier import is_valid_person_name
         effective_host_name = host_res.host_name
         if not effective_host_name and contacts_found:
             for c in contacts_found:
@@ -673,27 +844,6 @@ class ResearchWorkflowManager:
             for ev_url in host_res.evidence_urls:
                 add_evidence(
                     db, task_id, "person", host_person.id, ev_url, "Host Discovery", host_res.notes, agency_id=agency_id
-                )
-
-        company_obj = None
-        effective_company_name = comp_res.company_name
-        if not effective_company_name:
-            if host_person and host_person.full_name:
-                effective_company_name = f"{host_person.full_name} Media"
-            elif orig_res.podcast_name:
-                effective_company_name = orig_res.podcast_name
-        if effective_company_name:
-            company_obj = upsert_company(
-                db=db,
-                company_name=effective_company_name,
-                linkedin_url=comp_res.company_linkedin_url,
-                website=comp_res.official_website,
-                location=comp_res.company_location,
-                agency_id=agency_id,
-            )
-            for ev_url in comp_res.evidence_urls:
-                add_evidence(
-                    db, task_id, "company", company_obj.id, ev_url, "Company Research", comp_res.notes, agency_id=agency_id
                 )
 
         if host_person and company_obj:
@@ -749,11 +899,28 @@ class ResearchWorkflowManager:
             if c.source_url:
                 add_evidence(db, task_id, "contact", c_obj.id, c.source_url, c.source_type, c.notes, agency_id=agency_id)
 
+        if qa.qualification_status == "Qualified" and not (orig_res.manual_review_required or ver.manual_review_required):
+            final_stage = "Qualified"
+        elif primary_contact and primary_contact.email and qa.qualification_status == "Qualified":
+            final_stage = "Email Found"
+        else:
+            final_stage = "Needs Review"
+
+        upsert_task_lead(
+            db=db,
+            research_task_id=task_id,
+            linkedin_post_id=post.id,
+            podcast_id=podcast.id,
+            lead_stage=final_stage,
+            agency_id=agency_id,
+        )
         db.commit()
+        await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=podcast.id, lead_stage=final_stage)
         return {
             "post_id": post.id,
             "podcast_id": podcast.id,
             "status": qa.qualification_status,
+            "lead_stage": final_stage,
             "host_name": host_person.full_name if host_person else None,
             "email": primary_contact.email if primary_contact else None,
         }
@@ -763,7 +930,17 @@ class ResearchWorkflowManager:
             ctx = self._active_tasks.get(task_id)
 
         def is_stop() -> bool:
-            return (ctx.stop_requested if ctx else False) or self._stop_requested
+            if ctx is not None:
+                return ctx.stop_requested
+            return self._stop_requested
+
+        def is_stopped_in_db() -> bool:
+            with SessionLocal() as db_chk:
+                row = db_chk.query(ResearchTask.task_status).filter(ResearchTask.id == task_id).first()
+                return bool(row and row[0] == "stopped")
+
+        settings = get_settings()
+        cancelled_exc = False
 
         db = SessionLocal()
         try:
@@ -771,7 +948,6 @@ class ResearchWorkflowManager:
             if not task:
                 return
             keyword = task.search_keyword
-            max_posts = task.max_posts
             threshold = task.quality_threshold
             agency_id = task.agency_id
             task.task_status = "running"
@@ -783,11 +959,12 @@ class ResearchWorkflowManager:
         try:
             await self._log(task_id, "browser_init", "start", f"Starting browser research for '{keyword}'.", progress=5)
 
+            active_browser = None
+            browser_started = False
+            info: dict[str, Any] = {}
             if use_browser:
                 agency_session = browser_manager.get_session(agency_id)
                 active_browser = agency_session if agency_session.is_local_connected else None
-                browser_started = False
-                info: dict[str, Any] = {}
                 if active_browser is not None:
                     try:
                         info = await active_browser.start()
@@ -796,136 +973,96 @@ class ResearchWorkflowManager:
                         logger.warning("Browser startup notice: %s", b_exc)
                         browser_started = False
 
-                if browser_started:
-                    await self._log(
-                        task_id,
-                        "browser_ready",
-                        "launch",
-                        f"Local desktop Chrome active. Navigating research tabs.",
-                        url=info.get("url"),
-                        progress=10,
-                    )
+            if browser_started:
+                await self._log(
+                    task_id,
+                    "browser_ready",
+                    "launch",
+                    f"Local desktop Chrome active. Navigating research tabs.",
+                    url=info.get("url"),
+                    progress=10,
+                )
+            else:
+                await self._log(
+                    task_id,
+                    "cloud_research",
+                    "cloud_start",
+                    f"Cloud AI Research Engine active (Zero-Browser RAM Mode). Researching '{keyword}' via Tavily, YouTube API & Gemini.",
+                    url=None,
+                    progress=10,
+                )
+
+            # Continuous Autonomous Research Loop
+            # Searches across user-specified podcast topic keywords across YouTube & LinkedIn
+            SEARCH_KEYWORDS = generate_search_keyword_variations(keyword)
+            seen_urls: set[str] = set()
+            seen_channel_urls: set[str] = set()
+            seen_channel_names: set[str] = set()
+            seen_podcast_names: set[str] = set()
+            seen_host_names: set[str] = set()
+            seen_emails: set[str] = set()
+            total_processed = 0
+            cycle = 0
+            consecutive_empty_cycles = 0
+
+            GENERIC_IGNORE_TITLES = {
+                "podcast", "podcasts", "real estate podcast", "real estate podcast in us",
+                "saas podcast", "tech podcast", "ai podcast", "general", "unresolved podcast",
+                "real estate", "commercial real estate", "property podcast", "show", "shows",
+            }
+            # Track entities discovered in current task execution to avoid duplicate processing across cycles
+            seen_urls: set[str] = set()
+            seen_channel_urls: set[str] = set()
+            seen_channel_names: set[str] = set()
+            seen_podcast_names: set[str] = set()
+            seen_emails: set[str] = set()
+            seen_host_names: set[str] = set()
+
+            while not is_stop():
+                if not await self._wait_if_paused(task_id, ctx) or is_stop() or is_stopped_in_db():
+                    if ctx:
+                        ctx.stop_requested = True
+                    break
+                current_kw = get_cycle_keyword(keyword, SEARCH_KEYWORDS, cycle)
+                cycle += 1
+                batch_candidates: list[dict[str, Any]] = []
+
+                # 1. YouTube Discovery (Dedicated YouTube Tab in Chrome if active, or high-speed Zero-RAM HTTP search)
+                cycle_mod = (cycle - 1) % 6
+                sort_mode = "relevance"
+                if cycle_mod == 0:
+                    yt_query = f"{current_kw} podcast" if "podcast" not in current_kw.lower() else current_kw
+                elif cycle_mod == 1:
+                    yt_query = f"Latest {current_kw} 2026"
+                    sort_mode = "recent"
+                elif cycle_mod == 2:
+                    yt_query = f"Top {current_kw} podcast channel"
+                    sort_mode = "channel"
+                elif cycle_mod == 3:
+                    yt_query = f"Best {current_kw} podcast host interview"
+                elif cycle_mod == 4:
+                    yt_query = f"{current_kw} founder podcast show"
+                    sort_mode = "recent"
                 else:
-                    await self._log(
-                        task_id,
-                        "cloud_research",
-                        "cloud_start",
-                        f"Cloud AI Research Engine active (Zero-Browser RAM Mode). Researching '{keyword}' via Tavily, YouTube API & Gemini.",
-                        url=None,
-                        progress=10,
-                    )
+                    yt_query = f"{current_kw} podcast episode"
 
-                # Continuous Autonomous Research Loop
-                # Searches across user-specified podcast topic keywords across YouTube & LinkedIn
-                SEARCH_KEYWORDS = generate_search_keyword_variations(keyword)
-                seen_urls: set[str] = set()
-                seen_channel_urls: set[str] = set()
-                seen_channel_names: set[str] = set()
-                seen_podcast_names: set[str] = set()
-                seen_host_names: set[str] = set()
-                seen_emails: set[str] = set()
-                total_processed = 0
-                cycle = 0
-                consecutive_empty_cycles = 0
-
-                GENERIC_IGNORE_TITLES = {
-                    "podcast", "podcasts", "real estate podcast", "real estate podcast in us",
-                    "saas podcast", "tech podcast", "ai podcast", "general", "unresolved podcast",
-                    "real estate", "commercial real estate", "property podcast", "show", "shows",
-                }
-                # Track entities discovered in current task execution to avoid duplicate processing across cycles
-                seen_urls: set[str] = set()
-                seen_channel_urls: set[str] = set()
-                seen_channel_names: set[str] = set()
-                seen_podcast_names: set[str] = set()
-                seen_emails: set[str] = set()
-                seen_host_names: set[str] = set()
-
-                while not is_stop():
-                    current_kw = SEARCH_KEYWORDS[cycle % len(SEARCH_KEYWORDS)]
-                    cycle += 1
-                    batch_candidates: list[dict[str, Any]] = []
-
-                    # 1. YouTube Discovery (Dedicated YouTube Tab in Chrome if active, or high-speed Zero-RAM HTTP search)
-                    cycle_mod = (cycle - 1) % 6
-                    sort_mode = "relevance"
-                    if cycle_mod == 0:
-                        yt_query = f"{current_kw} podcast" if "podcast" not in current_kw.lower() else current_kw
-                    elif cycle_mod == 1:
-                        yt_query = f"Latest {current_kw} 2026"
-                        sort_mode = "recent"
-                    elif cycle_mod == 2:
-                        yt_query = f"Top {current_kw} podcast channel"
-                        sort_mode = "channel"
-                    elif cycle_mod == 3:
-                        yt_query = f"Best {current_kw} podcast host interview"
-                    elif cycle_mod == 4:
-                        yt_query = f"{current_kw} founder podcast show"
-                        sort_mode = "recent"
-                    else:
-                        yt_query = f"{current_kw} podcast episode"
-
-                    yt_search_url = build_youtube_search_url(yt_query, sort_by=sort_mode)
-                    await self._log(
-                        task_id,
-                        "youtube_search",
-                        "navigate",
-                        f"Searching YouTube for '{yt_query}' (cycle {cycle})...",
-                        url=yt_search_url,
-                        progress=min(95, 20 + (cycle % 12) * 5),
-                    )
-                    if browser_started and getattr(active_browser, "is_active", False):
-                        try:
-                            yt_nav = await active_browser.open_url(yt_search_url, screenshot_label=f"yt_search_{cycle}")
-                            if yt_nav.success:
-                                await active_browser.scroll("down", 1000)
-                                await asyncio.sleep(1)
-                                yt_html = await active_browser.get_html()
-                                yt_results = parse_youtube_search_results_from_html(yt_html)
-                                for y in yt_results:
-                                    candidate_url = y.get("video_url") or y.get("channel_url")
-                                    if not candidate_url or candidate_url in seen_urls:
-                                        continue
-                                    ch_name = (y.get("channel_name") or y.get("title") or current_kw).strip()
-                                    clean_ch = re.sub(r"[^\w\s]", "", ch_name.lower()).strip() if ch_name else ""
-                                    ch_u = canonicalize_url(y.get("channel_url")) or ""
-                                    clean_chu = ch_u.lower().rstrip("/") if ch_u else ""
-
-                                    # Skip if this channel or podcast was already discovered
-                                    if clean_chu and clean_chu in seen_channel_urls:
-                                        continue
-                                    if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
-                                        if clean_ch in seen_channel_names or clean_ch in seen_podcast_names:
-                                            continue
-
-                                    seen_urls.add(candidate_url)
-                                    if clean_chu:
-                                        seen_channel_urls.add(clean_chu)
-                                    if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
-                                        seen_channel_names.add(clean_ch)
-
-                                    batch_candidates.append({
-                                        "post_url": candidate_url,
-                                        "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}",
-                                        "posting_account": ch_name,
-                                        "posting_account_url": y.get("channel_url"),
-                                        "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
-                                        "has_video_element": True,
-                                        "published_label": "YouTube",
-                                        "keywords_matched": [current_kw, "podcast"],
-                                        "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
-                                        "comments": [],
-                                        "youtube_channel_url": y.get("channel_url"),
-                                        "podcast_name": ch_name,
-                                        "episode_title": y.get("title"),
-                                    })
-                        except Exception as yt_err:
-                            logger.warning("YouTube search step encountered error: %s", yt_err)
-                    else:
-                        # Zero-RAM Cloud Discovery Mode via direct YouTube HTTP search
-                        try:
-                            from app.services.page_extractor import search_youtube_http
-                            yt_results = await search_youtube_http(yt_query, max_results=16, sort_by=sort_mode)
+                yt_search_url = build_youtube_search_url(yt_query, sort_by=sort_mode)
+                await self._log(
+                    task_id,
+                    "youtube_search",
+                    "navigate",
+                    f"Searching YouTube for '{yt_query}' (cycle {cycle})...",
+                    url=yt_search_url,
+                    progress=min(95, 20 + (cycle % 12) * 5),
+                )
+                if browser_started and getattr(active_browser, "is_active", False):
+                    try:
+                        yt_nav = await active_browser.open_url(yt_search_url, screenshot_label=f"yt_search_{cycle}")
+                        if yt_nav.success:
+                            await active_browser.scroll("down", 1000)
+                            await asyncio.sleep(1)
+                            yt_html = await active_browser.get_html()
+                            yt_results = parse_youtube_search_results_from_html(yt_html)
                             for y in yt_results:
                                 candidate_url = y.get("video_url") or y.get("channel_url")
                                 if not candidate_url or candidate_url in seen_urls:
@@ -950,7 +1087,7 @@ class ResearchWorkflowManager:
 
                                 batch_candidates.append({
                                     "post_url": candidate_url,
-                                    "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}. {y.get('description', '')}",
+                                    "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}",
                                     "posting_account": ch_name,
                                     "posting_account_url": y.get("channel_url"),
                                     "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
@@ -963,352 +1100,413 @@ class ResearchWorkflowManager:
                                     "podcast_name": ch_name,
                                     "episode_title": y.get("title"),
                                 })
-                        except Exception as yt_err:
-                            logger.warning("Cloud YouTube HTTP search step error: %s", yt_err)
+                    except Exception as yt_err:
+                        logger.warning("YouTube search step encountered error: %s", yt_err)
+                else:
+                    # Zero-RAM Cloud Discovery Mode via direct YouTube HTTP search
+                    try:
+                        from app.services.page_extractor import search_youtube_http
+                        yt_results = await search_youtube_http(yt_query, max_results=16, sort_by=sort_mode)
+                        for y in yt_results:
+                            candidate_url = y.get("video_url") or y.get("channel_url")
+                            if not candidate_url or candidate_url in seen_urls:
+                                continue
+                            ch_name = (y.get("channel_name") or y.get("title") or current_kw).strip()
+                            clean_ch = re.sub(r"[^\w\s]", "", ch_name.lower()).strip() if ch_name else ""
+                            ch_u = canonicalize_url(y.get("channel_url")) or ""
+                            clean_chu = ch_u.lower().rstrip("/") if ch_u else ""
 
-                        # Resilient fallback if direct YouTube HTTP returned 0 results on cloud IP
-                        if not batch_candidates:
-                            try:
-                                from app.services.tavily_search import search_tavily
-                                yt_web_res = await search_tavily(f"site:youtube.com {current_kw} podcast channel", max_results=6)
-                                for r in yt_web_res:
-                                    u = r.get("url", "")
-                                    if not u or u in seen_urls:
-                                        continue
-                                    if not ("youtube.com" in u or "youtu.be" in u):
-                                        continue
-                                    t = (r.get("title") or "").split("- YouTube")[0].split("|")[0].strip()
-                                    clean_t = re.sub(r"[^\w\s]", "", t.lower()).strip()
-                                    if clean_t and clean_t in seen_channel_names:
-                                        continue
-                                    seen_urls.add(u)
-                                    if clean_t:
-                                        seen_channel_names.add(clean_t)
-                                    ch_u = u if ("/channel/" in u or "/@" in u or "/c/" in u) else None
-                                    batch_candidates.append({
-                                        "post_url": u,
-                                        "post_caption": r.get("content") or f"{t} - {current_kw}",
-                                        "posting_account": t,
-                                        "posting_account_url": ch_u,
-                                        "video_url": u if "watch?v=" in u else None,
-                                        "has_video_element": True,
-                                        "published_label": "YouTube",
-                                        "keywords_matched": [current_kw, "podcast"],
-                                        "external_urls": [u],
-                                        "comments": [],
-                                        "youtube_channel_url": ch_u,
-                                        "podcast_name": t,
-                                        "episode_title": t,
-                                    })
-                            except Exception as yt_fallback_err:
-                                logger.debug("YouTube web fallback error: %s", yt_fallback_err)
+                            # Skip if this channel or podcast was already discovered
+                            if clean_chu and clean_chu in seen_channel_urls:
+                                continue
+                            if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
+                                if clean_ch in seen_channel_names or clean_ch in seen_podcast_names:
+                                    continue
 
-                    # 2. LinkedIn Discovery (Dedicated LinkedIn Tab in existing Chrome window if active, or Cloud Web Discovery)
-                    if browser_started and getattr(active_browser, "is_active", False):
-                        li_search_url = build_linkedin_video_search_url(current_kw)
-                        await self._log(
-                            task_id,
-                            "linkedin_search",
-                            "navigate",
-                            f"Searching LinkedIn Posts (video) for '{current_kw}' (cycle {cycle})...",
-                            url=li_search_url,
-                            progress=min(95, 22 + (cycle % 12) * 5),
-                        )
-                        try:
-                            li_nav = await active_browser.open_url(li_search_url, screenshot_label=f"li_search_{cycle}")
-                            if li_nav.gate and li_nav.gate.restricted:
-                                await self._log(
-                                    task_id,
-                                    "access_gate",
-                                    li_nav.gate.gate_type or "login_wall",
-                                    f"LinkedIn login page open in Chrome. Sign in when convenient to enable full LinkedIn feed scraping. YouTube & public podcast network research continues seamlessly.",
-                                    url=li_nav.url,
-                                    level="WARNING",
-                                    screenshot_path=li_nav.screenshot_path,
-                                    )
-                            elif li_nav.success:
-                                for scroll_idx in range(2):
-                                    if is_stop() or not await self._wait_if_paused(task_id, ctx):
-                                        break
-                                    html = await active_browser.get_html()
-                                    parsed = parse_linkedin_posts_from_html(html, keyword=current_kw)
-                                    for item in parsed:
-                                        post_u = item.get("post_url")
-                                        if not post_u or post_u in seen_urls:
-                                            continue
-                                        acct = (item.get("posting_account") or "").strip()
-                                        clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
-                                        if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
-                                            continue
-                                        seen_urls.add(post_u)
-                                        if clean_acct:
-                                            seen_channel_names.add(clean_acct)
-                                        batch_candidates.append(item)
-                                    await active_browser.scroll("down", 800)
-                        except Exception as li_err:
-                            logger.warning("LinkedIn search step encountered error: %s", li_err)
-                    else:
-                        # Cloud LinkedIn Discovery via targeted web search (Zero-RAM mode)
+                            seen_urls.add(candidate_url)
+                            if clean_chu:
+                                seen_channel_urls.add(clean_chu)
+                            if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
+                                seen_channel_names.add(clean_ch)
+
+                            batch_candidates.append({
+                                "post_url": candidate_url,
+                                "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}. {y.get('description', '')}",
+                                "posting_account": ch_name,
+                                "posting_account_url": y.get("channel_url"),
+                                "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
+                                "has_video_element": True,
+                                "published_label": "YouTube",
+                                "keywords_matched": [current_kw, "podcast"],
+                                "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
+                                "comments": [],
+                                "youtube_channel_url": y.get("channel_url"),
+                                "podcast_name": ch_name,
+                                "episode_title": y.get("title"),
+                            })
+                    except Exception as yt_err:
+                        logger.warning("Cloud YouTube HTTP search step error: %s", yt_err)
+
+                    # Resilient fallback if direct YouTube HTTP returned 0 results on cloud IP
+                    if not batch_candidates:
                         try:
                             from app.services.tavily_search import search_tavily
-                            from urllib.parse import quote_plus
-                            li_term = ["podcast video", "podcast host", "founder interview", "podcast episode", "creator show"][cycle % 5]
-                            await self._log(
-                                task_id,
-                                "linkedin_search",
-                                "search",
-                                f"Searching LinkedIn for '{current_kw}' {li_term} (cycle {cycle})...",
-                                url=f"https://www.linkedin.com/search/results/content/?keywords={quote_plus(current_kw)}",
-                                progress=min(95, 22 + (cycle % 12) * 5),
-                            )
-                            li_results = await search_tavily(f"site:linkedin.com/posts {current_kw} {li_term}", max_results=5)
-                            if len(li_results) < 2:
-                                li_in_results = await search_tavily(f"site:linkedin.com/in {current_kw} podcast host", max_results=4)
-                                li_results.extend(li_in_results)
-                            for r in li_results:
-                                post_u = r.get("url", "")
-                                if not post_u or post_u in seen_urls:
-                                    continue
-                                if not ("linkedin.com/posts" in post_u or "linkedin.com/feed" in post_u or "linkedin.com/in" in post_u):
-                                    continue
-                                raw_title = r.get("title") or ""
-                                acct_m = re.search(r"^([^|\-:–—]+?)(?:\s+(?:on\s+LinkedIn|[-|–—]|\–|\—))", raw_title)
-                                acct = acct_m.group(1).strip() if acct_m else raw_title.split("-")[0].strip()[:50]
-                                if not acct or acct.lower() in ("linkedin", "post", "activity", "video"):
-                                    acct = f"{current_kw} Host"
-                                clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
-                                if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
-                                    continue
-                                content = r.get("content") or ""
-                                pod_m = re.search(r"(?:podcast|show):\s*([\"'‘“]?)([A-Za-z0-9\s&'-]{3,50})\1", content, re.IGNORECASE)
-                                pod_name = pod_m.group(2).strip() if pod_m else (f"{acct} Podcast" if "podcast" not in acct.lower() else acct)
-                                seen_urls.add(post_u)
-                                if clean_acct:
-                                    seen_channel_names.add(clean_acct)
-                                batch_candidates.append({
-                                    "post_url": post_u,
-                                    "post_caption": content or raw_title,
-                                    "posting_account": acct,
-                                    "posting_account_url": post_u if "linkedin.com/in" in post_u else None,
-                                    "video_url": post_u,
-                                    "has_video_element": True,
-                                    "published_label": "LinkedIn",
-                                    "keywords_matched": [current_kw, "podcast", "linkedin"],
-                                    "external_urls": [post_u],
-                                    "comments": [],
-                                    "podcast_name": pod_name,
-                                    "episode_title": raw_title[:100],
-                                })
-                        except Exception as li_err:
-                            logger.warning("Cloud LinkedIn search encountered error: %s", li_err)
-
-                    # 3. Cloud Podcast Directory & RSS Discovery (Apple Podcasts API + RSS Feed Metadata - 100% Cloud-Reliable)
-                    if not is_stop():
-                        try:
-                            from app.services.page_extractor import search_itunes_podcasts
-                            kw_lower = keyword.lower()
-                            country_code = "US"
-                            if "in uk" in kw_lower or "uk based" in kw_lower:
-                                country_code = "GB"
-                            elif "in india" in kw_lower:
-                                country_code = "IN"
-                            elif "in canada" in kw_lower:
-                                country_code = "CA"
-
-                            itunes_offset = ((cycle - 1) % 5) * 6
-                            await self._log(
-                                task_id,
-                                "podcast_directory",
-                                "search",
-                                f"Scanning Podcast Directory & RSS feeds for '{current_kw}' (cycle {cycle})...",
-                                progress=min(95, 24 + (cycle % 12) * 5),
-                            )
-                            it_results = await search_itunes_podcasts(current_kw, max_results=8, country=country_code, offset=itunes_offset)
-                            if len(it_results) < 3:
-                                broad_results = await search_itunes_podcasts(keyword, max_results=8, country=country_code, offset=(cycle - 1) * 6)
-                                it_results.extend(broad_results)
-
-                            for item in it_results:
-                                post_u = item.get("post_url")
-                                if not post_u or post_u in seen_urls:
-                                    continue
-                                pod_n = (item.get("podcast_name") or "").strip()
-                                clean_pod = re.sub(r"[^\w\s]", "", pod_n.lower()).strip()
-                                if clean_pod and len(clean_pod) >= 4 and (clean_pod in seen_channel_names or clean_pod in seen_podcast_names):
-                                    continue
-                                seen_urls.add(post_u)
-                                if clean_pod:
-                                    seen_channel_names.add(clean_pod)
-                                    seen_podcast_names.add(clean_pod)
-                                batch_candidates.append(item)
-                        except Exception as it_err:
-                            logger.debug("Podcast directory discovery notice: %s", it_err)
-
-                    # 4. Augmented discovery via Tavily if candidates are still low
-                    if len(batch_candidates) < 3 and not is_stop():
-                        try:
-                            from app.services.tavily_search import search_tavily
-                            cycle_term = ["channel", "host", "founder", "interviews", "episodes"][cycle % 5]
-                            t_res = await search_tavily(f"{current_kw} podcast {cycle_term}", max_results=6)
-                            for r in t_res:
+                            yt_web_res = await search_tavily(f"site:youtube.com {current_kw} podcast channel", max_results=6)
+                            for r in yt_web_res:
                                 u = r.get("url", "")
-                                if not u or u in seen_urls or any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
+                                if not u or u in seen_urls:
                                     continue
-                                raw_t = (r.get("title") or "").split("|")[0].split(" - ")[0].split(" on Apple")[0].strip()[:80]
-                                if not raw_t or raw_t.startswith("http://") or raw_t.startswith("https://") or "www." in raw_t:
-                                    from urllib.parse import urlparse
-                                    p_parts = [p for p in urlparse(u).path.split("/") if p]
-                                    slug_words = []
-                                    for p in reversed(p_parts):
-                                        words = [w for w in re.split(r"[-_]+", p) if not w.isdigit() and len(w) > 1]
-                                        if len(words) >= 2:
-                                            slug_words = words
-                                            break
-                                    if slug_words:
-                                        title = " ".join(slug_words).title()
-                                        if "podcast" not in title.lower() and "show" not in title.lower():
-                                            title = f"{title} Podcast"
-                                    else:
-                                        title = f"{current_kw} Show"
-                                else:
-                                    title = raw_t
-                                clean_t = re.sub(r"[^\w\s]", "", title.lower()).strip()
-                                if clean_t and len(clean_t) >= 4 and (clean_t in seen_channel_names or clean_t in seen_podcast_names):
+                                if not ("youtube.com" in u or "youtu.be" in u):
+                                    continue
+                                t = (r.get("title") or "").split("- YouTube")[0].split("|")[0].strip()
+                                clean_t = re.sub(r"[^\w\s]", "", t.lower()).strip()
+                                if clean_t and clean_t in seen_channel_names:
                                     continue
                                 seen_urls.add(u)
                                 if clean_t:
                                     seen_channel_names.add(clean_t)
-                                ch_url = u if ("youtube.com/@" in u or "youtube.com/channel/" in u or "youtube.com/c/" in u) else None
+                                ch_u = u if ("/channel/" in u or "/@" in u or "/c/" in u) else None
                                 batch_candidates.append({
-                                        "post_url": u,
-                                        "post_caption": r.get("content") or f"{title} - {current_kw}",
-                                        "posting_account": title,
-                                        "posting_account_url": ch_url,
-                                        "video_url": u if "youtube.com/watch" in u else None,
-                                        "has_video_element": True,
-                                        "published_label": "Web/Tavily",
-                                        "keywords_matched": [current_kw, "podcast"],
-                                        "external_urls": [u],
-                                        "comments": [],
-                                        "youtube_channel_url": ch_url,
-                                        "podcast_name": title,
-                                    })
-                        except Exception as exc:
-                            logger.debug("Tavily fallback: %s", exc)
+                                    "post_url": u,
+                                    "post_caption": r.get("content") or f"{t} - {current_kw}",
+                                    "posting_account": t,
+                                    "posting_account_url": ch_u,
+                                    "video_url": u if "watch?v=" in u else None,
+                                    "has_video_element": True,
+                                    "published_label": "YouTube",
+                                    "keywords_matched": [current_kw, "podcast"],
+                                    "external_urls": [u],
+                                    "comments": [],
+                                    "youtube_channel_url": ch_u,
+                                    "podcast_name": t,
+                                    "episode_title": t,
+                                })
+                        except Exception as yt_fallback_err:
+                            logger.debug("YouTube web fallback error: %s", yt_fallback_err)
 
-                    if batch_candidates:
-                        consecutive_empty_cycles = 0
-                        await self._log(
-                            task_id,
-                            "multi_channel_discovery",
-                            "found",
-                            f"Discovered {len(batch_candidates)} candidate podcast channels & episodes for '{current_kw}'. Processing research on each channel...",
-                            progress=min(95, 25 + (total_processed % 35) * 2),
-                        )
-                    else:
-                        consecutive_empty_cycles += 1
-
-                    # 4. Process each discovered podcast/channel with resilient skip-on-error logic
-                    for candidate in batch_candidates:
-                        if is_stop() or not await self._wait_if_paused(task_id, ctx):
-                            break
-
-                        total_processed += 1
-                        channel_name = candidate.get("posting_account") or candidate.get("podcast_name") or f"Channel #{total_processed}"
-                        target_url = candidate.get("post_url") or candidate.get("youtube_channel_url")
-
-                        await self._log(
-                            task_id,
-                            "channel_research",
-                            "start",
-                            f"Researching channel/lead #{total_processed}: '{channel_name}'...",
-                            url=target_url,
-                            progress=min(95, 25 + (total_processed % 35) * 2),
-                        )
-
-                        db_item = SessionLocal()
-                        try:
-                            res = await self.process_single_post(
-                                db=db_item,
-                                task_id=task_id,
-                                post_data=candidate,
-                                quality_threshold=threshold,
-                                allow_live_browser=bool(browser_started),
-                                agency_id=agency_id,
-                                browser=active_browser,
-                                stop_requested=is_stop(),
-                                keyword=keyword,
-                            )
-                            lead_name = res.get("host_name")
-                            lead_email = res.get("email")
-                            status_val = res.get("status") or "Processed"
-                            if status_val == "Rejected":
-                                await self._log(
-                                    task_id,
-                                    "filter_rejected",
-                                    "skip",
-                                    f"Candidate '{channel_name}' rejected (Video quality score below threshold). Advancing...",
-                                    url=target_url,
-                                    progress=min(95, 28 + (total_processed % 35) * 2),
+                # 2. LinkedIn Discovery (Dedicated LinkedIn Tab in existing Chrome window if active, or Cloud Web Discovery)
+                if browser_started and getattr(active_browser, "is_active", False):
+                    li_search_url = build_linkedin_video_search_url(current_kw)
+                    await self._log(
+                        task_id,
+                        "linkedin_search",
+                        "navigate",
+                        f"Searching LinkedIn Posts (video) for '{current_kw}' (cycle {cycle})...",
+                        url=li_search_url,
+                        progress=min(95, 22 + (cycle % 12) * 5),
+                    )
+                    try:
+                        li_nav = await active_browser.open_url(li_search_url, screenshot_label=f"li_search_{cycle}")
+                        if li_nav.gate and li_nav.gate.restricted:
+                            await self._log(
+                                task_id,
+                                "access_gate",
+                                li_nav.gate.gate_type or "login_wall",
+                                f"LinkedIn login page open in Chrome. Sign in when convenient to enable full LinkedIn feed scraping. YouTube & public podcast network research continues seamlessly.",
+                                url=li_nav.url,
+                                level="WARNING",
+                                screenshot_path=li_nav.screenshot_path,
                                 )
-                            else:
-                                if lead_name:
-                                    clean_ln = re.sub(r"[^\w\s]", "", lead_name.lower()).strip()
-                                    if clean_ln and clean_ln not in ("pending id", "unverified host", "none"):
-                                        seen_host_names.add(clean_ln)
-                                if lead_email and lead_email.strip():
-                                    seen_emails.add(lead_email.strip().lower())
+                        elif li_nav.success:
+                            for scroll_idx in range(2):
+                                if is_stop() or not await self._wait_if_paused(task_id, ctx):
+                                    break
+                                html = await active_browser.get_html()
+                                parsed = parse_linkedin_posts_from_html(html, keyword=current_kw)
+                                for item in parsed:
+                                    post_u = item.get("post_url")
+                                    if not post_u or post_u in seen_urls:
+                                        continue
+                                    acct = (item.get("posting_account") or "").strip()
+                                    clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
+                                    if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
+                                        continue
+                                    seen_urls.add(post_u)
+                                    if clean_acct:
+                                        seen_channel_names.add(clean_acct)
+                                    batch_candidates.append(item)
+                                await active_browser.scroll("down", 800)
+                    except Exception as li_err:
+                        logger.warning("LinkedIn search step encountered error: %s", li_err)
+                else:
+                    # Cloud LinkedIn Discovery via targeted web search (Zero-RAM mode)
+                    try:
+                        from app.services.tavily_search import search_tavily
+                        from urllib.parse import quote_plus
+                        li_term = ["podcast video", "podcast host", "founder interview", "podcast episode", "creator show"][cycle % 5]
+                        await self._log(
+                            task_id,
+                            "linkedin_search",
+                            "search",
+                            f"Searching LinkedIn for '{current_kw}' {li_term} (cycle {cycle})...",
+                            url=f"https://www.linkedin.com/search/results/content/?keywords={quote_plus(current_kw)}",
+                            progress=min(95, 22 + (cycle % 12) * 5),
+                        )
+                        li_results = await search_tavily(f"site:linkedin.com/posts {current_kw} {li_term}", max_results=5)
+                        if len(li_results) < 2:
+                            li_in_results = await search_tavily(f"site:linkedin.com/in {current_kw} podcast host", max_results=4)
+                            li_results.extend(li_in_results)
+                        for r in li_results:
+                            post_u = r.get("url", "")
+                            if not post_u or post_u in seen_urls:
+                                continue
+                            if not ("linkedin.com/posts" in post_u or "linkedin.com/feed" in post_u or "linkedin.com/in" in post_u):
+                                continue
+                            raw_title = r.get("title") or ""
+                            acct_m = re.search(r"^([^|\-:–—]+?)(?:\s+(?:on\s+LinkedIn|[-|–—]|\–|\—))", raw_title)
+                            acct = acct_m.group(1).strip() if acct_m else raw_title.split("-")[0].strip()[:50]
+                            if not acct or acct.lower() in ("linkedin", "post", "activity", "video"):
+                                acct = f"{current_kw} Host"
+                            clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
+                            if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
+                                continue
+                            content = r.get("content") or ""
+                            pod_m = re.search(r"(?:podcast|show):\s*([\"'‘“]?)([A-Za-z0-9\s&'-]{3,50})\1", content, re.IGNORECASE)
+                            pod_name = pod_m.group(2).strip() if pod_m else (f"{acct} Podcast" if "podcast" not in acct.lower() else acct)
+                            seen_urls.add(post_u)
+                            if clean_acct:
+                                seen_channel_names.add(clean_acct)
+                            batch_candidates.append({
+                                "post_url": post_u,
+                                "post_caption": content or raw_title,
+                                "posting_account": acct,
+                                "posting_account_url": post_u if "linkedin.com/in" in post_u else None,
+                                "video_url": post_u,
+                                "has_video_element": True,
+                                "published_label": "LinkedIn",
+                                "keywords_matched": [current_kw, "podcast", "linkedin"],
+                                "external_urls": [post_u],
+                                "comments": [],
+                                "podcast_name": pod_name,
+                                "episode_title": raw_title[:100],
+                            })
+                    except Exception as li_err:
+                        logger.warning("Cloud LinkedIn search encountered error: %s", li_err)
 
-                                if lead_email:
-                                    log_msg = f"Retrieved podcast '{channel_name}' (Host: {lead_name or 'Pending ID'}, Email: {lead_email}). Saved."
-                                elif lead_name:
-                                    log_msg = f"Retrieved podcast '{channel_name}' (Host: {lead_name}, Email searching...). Saved."
+                # 3. Cloud Podcast Directory & RSS Discovery (Apple Podcasts API + RSS Feed Metadata - 100% Cloud-Reliable)
+                if not is_stop():
+                    try:
+                        from app.services.page_extractor import search_itunes_podcasts
+                        kw_lower = keyword.lower()
+                        country_code = "US"
+                        if "in uk" in kw_lower or "uk based" in kw_lower:
+                            country_code = "GB"
+                        elif "in india" in kw_lower:
+                            country_code = "IN"
+                        elif "in canada" in kw_lower:
+                            country_code = "CA"
+
+                        itunes_offset = ((cycle - 1) % 5) * 6
+                        await self._log(
+                            task_id,
+                            "podcast_directory",
+                            "search",
+                            f"Scanning Podcast Directory & RSS feeds for '{current_kw}' (cycle {cycle})...",
+                            progress=min(95, 24 + (cycle % 12) * 5),
+                        )
+                        it_results = await search_itunes_podcasts(current_kw, max_results=8, country=country_code, offset=itunes_offset)
+                        if len(it_results) < 3:
+                            broad_results = await search_itunes_podcasts(keyword, max_results=8, country=country_code, offset=(cycle - 1) * 6)
+                            it_results.extend(broad_results)
+
+                        for item in it_results:
+                            post_u = item.get("post_url")
+                            if not post_u or post_u in seen_urls:
+                                continue
+                            pod_n = (item.get("podcast_name") or "").strip()
+                            clean_pod = re.sub(r"[^\w\s]", "", pod_n.lower()).strip()
+                            if clean_pod and len(clean_pod) >= 4 and (clean_pod in seen_channel_names or clean_pod in seen_podcast_names):
+                                continue
+                            seen_urls.add(post_u)
+                            if clean_pod:
+                                seen_channel_names.add(clean_pod)
+                                seen_podcast_names.add(clean_pod)
+                            batch_candidates.append(item)
+                    except Exception as it_err:
+                        logger.debug("Podcast directory discovery notice: %s", it_err)
+
+                # 4. Augmented discovery via Tavily if candidates are still low
+                if len(batch_candidates) < 3 and not is_stop():
+                    try:
+                        from app.services.tavily_search import search_tavily
+                        cycle_term = ["channel", "host", "founder", "interviews", "episodes"][cycle % 5]
+                        t_res = await search_tavily(f"{current_kw} podcast {cycle_term}", max_results=6)
+                        for r in t_res:
+                            u = r.get("url", "")
+                            if not u or u in seen_urls or any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
+                                continue
+                            raw_t = (r.get("title") or "").split("|")[0].split(" - ")[0].split(" on Apple")[0].strip()[:80]
+                            if not raw_t or raw_t.startswith("http://") or raw_t.startswith("https://") or "www." in raw_t:
+                                from urllib.parse import urlparse
+                                p_parts = [p for p in urlparse(u).path.split("/") if p]
+                                slug_words = []
+                                for p in reversed(p_parts):
+                                    words = [w for w in re.split(r"[-_]+", p) if not w.isdigit() and len(w) > 1]
+                                    if len(words) >= 2:
+                                        slug_words = words
+                                        break
+                                if slug_words:
+                                    title = " ".join(slug_words).title()
+                                    if "podcast" not in title.lower() and "show" not in title.lower():
+                                        title = f"{title} Podcast"
                                 else:
-                                    log_msg = f"Retrieved podcast '{channel_name}' (Status: {status_val}). Saved to workspace."
+                                    title = f"{current_kw} Show"
+                            else:
+                                title = raw_t
+                            clean_t = re.sub(r"[^\w\s]", "", title.lower()).strip()
+                            if clean_t and len(clean_t) >= 4 and (clean_t in seen_channel_names or clean_t in seen_podcast_names):
+                                continue
+                            seen_urls.add(u)
+                            if clean_t:
+                                seen_channel_names.add(clean_t)
+                            ch_url = u if ("youtube.com/@" in u or "youtube.com/channel/" in u or "youtube.com/c/" in u) else None
+                            batch_candidates.append({
+                                    "post_url": u,
+                                    "post_caption": r.get("content") or f"{title} - {current_kw}",
+                                    "posting_account": title,
+                                    "posting_account_url": ch_url,
+                                    "video_url": u if "youtube.com/watch" in u else None,
+                                    "has_video_element": True,
+                                    "published_label": "Web/Tavily",
+                                    "keywords_matched": [current_kw, "podcast"],
+                                    "external_urls": [u],
+                                    "comments": [],
+                                    "youtube_channel_url": ch_url,
+                                    "podcast_name": title,
+                                })
+                    except Exception as exc:
+                        logger.debug("Tavily fallback: %s", exc)
 
-                                await self._log(
-                                    task_id,
-                                    "next_channel",
-                                    "continue",
-                                    log_msg,
-                                    url=target_url,
-                                    progress=min(95, 28 + (total_processed % 35) * 2),
-                                )
-                                # Invalidate cache immediately so new lead appears in dashboard table in real time
-                                from app.api.v1.agent import invalidate_agent_cache
-                                invalidate_agent_cache(agency_id)
-                                await self.events.publish({"type": "lead_discovered", "task_id": task_id, "channel": channel_name})
-                        except Exception as exc:
-                            logger.warning("Error processing channel '%s': %s", channel_name, exc)
+                if batch_candidates:
+                    consecutive_empty_cycles = 0
+                    await self._log(
+                        task_id,
+                        "multi_channel_discovery",
+                        "found",
+                        f"Discovered {len(batch_candidates)} candidate podcast channels & episodes for '{current_kw}'. Processing research on each channel...",
+                        progress=min(95, 25 + (total_processed % 35) * 2),
+                    )
+                else:
+                    consecutive_empty_cycles += 1
+
+                # 4. Process each discovered podcast/channel with resilient skip-on-error logic
+                for candidate in batch_candidates:
+                    if is_stop() or not await self._wait_if_paused(task_id, ctx):
+                        break
+
+                    total_processed += 1
+                    channel_name = candidate.get("posting_account") or candidate.get("podcast_name") or f"Channel #{total_processed}"
+                    target_url = candidate.get("post_url") or candidate.get("youtube_channel_url")
+
+                    await self._log(
+                        task_id,
+                        "channel_research",
+                        "start",
+                        f"Researching channel/lead #{total_processed}: '{channel_name}'...",
+                        url=target_url,
+                        progress=min(95, 25 + (total_processed % 35) * 2),
+                    )
+
+                    db_item = SessionLocal()
+                    try:
+                        res = await self.process_single_post(
+                            db=db_item,
+                            task_id=task_id,
+                            post_data=candidate,
+                            quality_threshold=threshold,
+                            allow_live_browser=bool(browser_started),
+                            agency_id=agency_id,
+                            browser=active_browser,
+                            stop_requested=is_stop(),
+                            keyword=keyword,
+                        )
+                        lead_name = res.get("host_name")
+                        lead_email = res.get("email")
+                        status_val = res.get("status") or "Processed"
+                        if status_val == "Rejected":
+                            await self._log(
+                                task_id,
+                                "filter_rejected",
+                                "skip",
+                                f"Candidate '{channel_name}' rejected (Video quality score below threshold). Advancing...",
+                                url=target_url,
+                                progress=min(95, 28 + (total_processed % 35) * 2),
+                            )
+                        else:
+                            if lead_name:
+                                clean_ln = re.sub(r"[^\w\s]", "", lead_name.lower()).strip()
+                                if clean_ln and clean_ln not in ("pending id", "unverified host", "none"):
+                                    seen_host_names.add(clean_ln)
+                            if lead_email and lead_email.strip():
+                                seen_emails.add(lead_email.strip().lower())
+
+                            if lead_email:
+                                log_msg = f"Retrieved podcast '{channel_name}' (Host: {lead_name or 'Pending ID'}, Email: {lead_email}). Saved."
+                            elif lead_name:
+                                log_msg = f"Retrieved podcast '{channel_name}' (Host: {lead_name}, Email searching...). Saved."
+                            else:
+                                log_msg = f"Retrieved podcast '{channel_name}' (Status: {status_val}). Saved to workspace."
+
                             await self._log(
                                 task_id,
                                 "next_channel",
-                                "skip",
-                                f"Notice: Could not fetch details for channel '{channel_name}': {exc}. Gracefully moving to next channel...",
+                                "continue",
+                                log_msg,
                                 url=target_url,
-                                level="WARNING",
+                                progress=min(95, 28 + (total_processed % 35) * 2),
                             )
-                        finally:
-                            db_item.close()
+                            # Invalidate cache immediately so new lead appears in dashboard table in real time
+                            from app.api.v1.agent import invalidate_agent_cache
+                            invalidate_agent_cache(agency_id)
+                            await self.events.publish({"type": "lead_discovered", "task_id": task_id, "channel": channel_name})
+                    except Exception as exc:
+                        logger.warning("Error processing channel '%s': %s", channel_name, exc)
+                        await self._log(
+                            task_id,
+                            "next_channel",
+                            "skip",
+                            f"Notice: Could not fetch details for channel '{channel_name}': {exc}. Gracefully moving to next channel...",
+                            url=target_url,
+                            level="WARNING",
+                        )
+                    finally:
+                        db_item.close()
 
-                    # Clean up any extra background tabs opened during research to free RAM and CPU
-                    if browser_started and getattr(active_browser, "is_active", False):
-                        try:
-                            await active_browser.cleanup_stray_tabs()
-                        except Exception:
-                            pass
+                # Clean up any extra background tabs opened during research to free RAM and CPU
+                if browser_started and getattr(active_browser, "is_active", False):
+                    try:
+                        await active_browser.cleanup_stray_tabs()
+                    except Exception:
+                        pass
 
-                    # Pause briefly before next cycle; continuous autonomous research continues until user stops
-                    if is_stop():
-                        break
-                    await asyncio.sleep(2)
+                # Safeguard: stop gracefully if consecutive empty cycles exceed limit
+                if consecutive_empty_cycles >= settings.research_max_empty_cycles:
+                    await self._log(
+                        task_id,
+                        "safeguard_pause",
+                        "stop",
+                        f"Safeguard triggered after {consecutive_empty_cycles} consecutive cycles with no new unique leads. Stopping safely while preserving all discovered data.",
+                        level="WARNING",
+                    )
+                    if ctx:
+                        ctx.stop_requested = True
+                    break
+
+                # Pause briefly before next cycle with rate-limit backoff on empty cycles
+                if is_stop():
+                    break
+                delay = settings.research_cycle_delay_seconds
+                if consecutive_empty_cycles > 0:
+                    delay = min(settings.research_backoff_max_seconds, delay * (1.5 ** min(consecutive_empty_cycles, 5)))
+                await asyncio.sleep(delay)
 
             # Final state update when stopped or completed
+            stopped_flag = is_stop() or cancelled_exc
             db_done = SessionLocal()
             try:
                 t = db_done.query(ResearchTask).filter(ResearchTask.id == task_id).first()
                 if t:
-                    if is_stop():
+                    if stopped_flag:
                         t.task_status = "stopped"
                         t.current_stage = "stopped"
                         t.progress = min(t.progress or 0, 95)
@@ -1318,14 +1516,16 @@ class ResearchWorkflowManager:
                         t.current_stage = "completed"
                         t.progress = 100
                         t.completed_at = datetime.now(timezone.utc)
-                    final_stats = compute_dashboard_statistics(db_done, agency_id=agency_id)
-                    action_word = "stopped" if is_stop() else "completed"
+                    from app.services.research_query import query_research_leads
+                    task_leads = query_research_leads(db_done, research_task_id=task_id, agency_id=agency_id)
+                    qualified_cnt = sum(1 for l in task_leads if l.get("qualification_status") == "Qualified")
+                    hosts_cnt = sum(1 for l in task_leads if l.get("host_full_name"))
+                    emails_cnt = sum(1 for l in task_leads if l.get("business_email"))
+                    action_word = "stopped" if stopped_flag else "completed"
                     summary_msg = (
-                        f"Research session {action_word} as per your instructions for '{keyword}'. "
-                        f"Retrieved: {final_stats['qualified_podcasts']} qualified podcast(s), "
-                        f"{final_stats['hosts_identified']} verified host(s), and "
-                        f"{final_stats['emails_discovered']} business email contact(s). "
-                        f"(Incomplete or half-retrieved records were safely filtered out)."
+                        f"Research task #{task_id} {action_word} for '{keyword}'. "
+                        f"Task summary: {len(task_leads)} discovered podcast(s), {qualified_cnt} qualified, "
+                        f"{hosts_cnt} host(s) identified, and {emails_cnt} business email(s) retrieved."
                     )
                     db_done.add(
                         AgentMessage(
@@ -1333,20 +1533,26 @@ class ResearchWorkflowManager:
                             research_task_id=task_id,
                             role="assistant",
                             content=summary_msg,
-                            metadata_json={"stats": final_stats},
+                            metadata_json={
+                                "task_id": task_id,
+                                "discovered": len(task_leads),
+                                "qualified": qualified_cnt,
+                                "hosts": hosts_cnt,
+                                "emails": emails_cnt,
+                            },
                         )
                     )
                     db_done.commit()
             finally:
                 db_done.close()
 
-            if is_stop():
-                await self._log(task_id, "stopped", "stop", "Research session stopped by user.")
+            if stopped_flag:
+                await self._log(task_id, "stopped", "stop", f"Research task #{task_id} stopped by user.")
+                await self.events.publish({"type": "task_stopped", "task_id": task_id})
             else:
                 await self._log(task_id, "completed", "done", "Research workflow finished. All data saved to PostgreSQL.", progress=100)
 
             # Best-effort n8n webhook trigger if configured
-            settings = get_settings()
             if settings.n8n_webhook_url:
                 try:
                     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -1357,6 +1563,25 @@ class ResearchWorkflowManager:
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Optional n8n webhook notification failed: %s", exc)
 
+        except asyncio.CancelledError:
+            cancelled_exc = True
+            if ctx:
+                ctx.stop_requested = True
+            db_cancel = SessionLocal()
+            try:
+                t = db_cancel.query(ResearchTask).filter(ResearchTask.id == task_id).first()
+                if t:
+                    t.task_status = "stopped"
+                    t.current_stage = "stopped"
+                    t.completed_at = datetime.now(timezone.utc)
+                    db_cancel.commit()
+            finally:
+                db_cancel.close()
+            try:
+                await self._log(task_id, "stopped", "stop", f"Task #{task_id} cancelled cleanly; discovered leads preserved.")
+                await self.events.publish({"type": "task_stopped", "task_id": task_id})
+            except Exception:
+                pass
         except Exception as exc:  # noqa: BLE001
             logger.exception("Research task %s failed", task_id)
             db_err = SessionLocal()
@@ -1372,7 +1597,7 @@ class ResearchWorkflowManager:
             await self._log(task_id, "error", "exception", f"Task failed: {exc}", level="ERROR")
         finally:
             if ctx:
-                ctx.status = "stopped" if is_stop() else "completed"
+                ctx.status = "stopped" if (is_stop() or cancelled_exc) else "completed"
             self._active_tasks.pop(task_id, None)
             if not any(t.status == "running" for t in self._active_tasks.values()):
                 self._agent_state = "idle"

@@ -55,7 +55,7 @@ async def start_research(
     payload: AgentStartRequest,
     agency_id: str = Depends(get_agency_id),
 ) -> AgentTaskSummary:
-    _cached_status_responses.pop(agency_id, None)
+    invalidate_agent_cache(agency_id)
     task = await workflow_manager.start_task(
         instruction=payload.instruction,
         search_keyword=payload.search_keyword,
@@ -64,25 +64,28 @@ async def start_research(
         use_browser=payload.use_browser,
         agency_id=agency_id,
     )
+    invalidate_agent_cache(agency_id)
     return _task_to_summary(task)
 
 
 @router.post("/pause")
 async def pause_research(task_id: int | None = None, agency_id: str = Depends(get_agency_id)) -> dict[str, bool]:
-    _cached_status_responses.pop(agency_id, None)
+    invalidate_agent_cache(agency_id)
     return {"paused": await workflow_manager.pause_task(task_id)}
 
 
 @router.post("/resume")
 async def resume_research(task_id: int | None = None, agency_id: str = Depends(get_agency_id)) -> dict[str, bool]:
-    _cached_status_responses.pop(agency_id, None)
+    invalidate_agent_cache(agency_id)
     return {"resumed": await workflow_manager.resume_task(task_id)}
 
 
 @router.post("/stop")
 async def stop_research(task_id: int | None = None, agency_id: str = Depends(get_agency_id)) -> dict[str, bool]:
-    _cached_status_responses.pop(agency_id, None)
-    return {"stopped": await workflow_manager.stop_task(task_id)}
+    invalidate_agent_cache(agency_id)
+    stopped = await workflow_manager.stop_task(task_id)
+    invalidate_agent_cache(agency_id)
+    return {"stopped": stopped}
 
 
 # High-performance in-memory cache partitioned per tenant/workspace
@@ -95,9 +98,15 @@ def invalidate_agent_cache(agency_id: str | None = None) -> None:
     """Invalidate in-memory status & lead caches so freshly retrieved leads appear immediately in UI."""
     global _cached_stats, _cached_leads, _cached_status_responses
     if agency_id:
-        _cached_stats.pop(agency_id, None)
-        _cached_leads.pop(agency_id, None)
-        _cached_status_responses.pop(agency_id, None)
+        for k in list(_cached_stats.keys()):
+            if k == agency_id or k.startswith(f"{agency_id}:"):
+                _cached_stats.pop(k, None)
+        for k in list(_cached_leads.keys()):
+            if k == agency_id or k.startswith(f"{agency_id}:"):
+                _cached_leads.pop(k, None)
+        for k in list(_cached_status_responses.keys()):
+            if k == agency_id or k.startswith(f"{agency_id}:"):
+                _cached_status_responses.pop(k, None)
     else:
         _cached_stats.clear()
         _cached_leads.clear()
@@ -106,15 +115,18 @@ def invalidate_agent_cache(agency_id: str | None = None) -> None:
 
 @router.get("/status", response_model=AgentStatusResponse)
 async def get_agent_status(
+    task_id: int | None = None,
     agency_id: str = Depends(get_agency_id),
     db: Session = Depends(get_db),
 ) -> AgentStatusResponse:
     global _cached_stats, _cached_leads, _cached_status_responses
     now = time.time()
+    cache_key = f"{agency_id}:{task_id if task_id is not None else 'auto'}"
 
-    # Fast-path cache return (0.1ms response time, completely removes frontend polling lag)
-    cached_entry = _cached_status_responses.get(agency_id)
-    if cached_entry and (now - cached_entry[0]) < 3.0:
+    # Fast-path cache return (short TTL while running, cleared on every lead/log update)
+    cached_entry = _cached_status_responses.get(cache_key)
+    ttl = 1.0 if workflow_manager.agent_state == "running" else 2.5
+    if cached_entry and (now - cached_entry[0]) < ttl:
         cached_resp = cached_entry[1]
         cached_resp.agent_state = workflow_manager.agent_state  # type: ignore[assignment]
         session = browser_manager.get_session(agency_id)
@@ -123,35 +135,61 @@ async def get_agent_status(
         return cached_resp
 
     active_task = None
+    all_recent_tasks: list[ResearchTask] = []
     logs = []
     messages = []
     try:
-        if workflow_manager.active_task_id is not None:
+        # Auto-heal: Any DB task still marked running/pending without an active in-memory worker is stale from a restart
+        active_mem_ids = {
+            tid for tid, ctx in workflow_manager._active_tasks.items()
+            if ctx.status in ("running", "paused")
+        }
+        stale_tasks = (
+            db.query(ResearchTask)
+            .filter(ResearchTask.agency_id == agency_id, ResearchTask.task_status.in_(["running", "pending"]))
+            .all()
+        )
+        healed = False
+        for st in stale_tasks:
+            if st.id not in active_mem_ids:
+                st.task_status = "stopped"
+                st.current_stage = "stopped"
+                healed = True
+        if healed:
+            db.commit()
+
+        recent_tasks_rows = (
+            db.query(ResearchTask)
+            .filter(ResearchTask.agency_id == agency_id)
+            .order_by(ResearchTask.id.desc())
+            .limit(12)
+            .all()
+        )
+        # Keep currently running/paused tasks first, then newest historical tasks (up to 6 total)
+        running_rows = [t for t in recent_tasks_rows if t.task_status in ("running", "paused")]
+        other_rows = [t for t in recent_tasks_rows if t.task_status not in ("running", "paused")]
+        all_recent_tasks = running_rows + other_rows[: max(1, 6 - len(running_rows))]
+
+        if task_id is not None:
+            active_task = (
+                db.query(ResearchTask)
+                .filter(ResearchTask.id == task_id, ResearchTask.agency_id == agency_id)
+                .first()
+            )
+        if active_task is None and workflow_manager.active_task_id is not None:
             active_task = (
                 db.query(ResearchTask)
                 .filter(ResearchTask.id == workflow_manager.active_task_id, ResearchTask.agency_id == agency_id)
                 .first()
             )
-        if active_task is None:
-            active_task = (
-                db.query(ResearchTask)
-                .filter(ResearchTask.agency_id == agency_id)
-                .order_by(ResearchTask.id.desc())
-                .first()
-            )
-        # Auto-heal: If no task is running in memory, ensure DB record is not marked as running
-        if active_task and workflow_manager.active_task_id is None and active_task.task_status == "running":
-            active_task.task_status = "stopped"
-            active_task.current_stage = "stopped"
-            db.commit()
+        if active_task is None and recent_tasks_rows:
+            active_task = recent_tasks_rows[0]
 
-        logs = (
-            db.query(AgentActivityLog)
-            .filter(AgentActivityLog.agency_id == agency_id)
-            .order_by(AgentActivityLog.id.desc())
-            .limit(20)
-            .all()
-        )
+        log_q = db.query(AgentActivityLog).filter(AgentActivityLog.agency_id == agency_id)
+        if active_task is not None:
+            log_q = log_q.filter(AgentActivityLog.research_task_id == active_task.id)
+        logs = log_q.order_by(AgentActivityLog.id.desc()).limit(25).all()
+
         recent_messages = (
             db.query(AgentMessage)
             .filter(AgentMessage.agency_id == agency_id)
@@ -170,55 +208,58 @@ async def get_agent_status(
             return cached_entry[1]
 
     session = browser_manager.get_session(agency_id)
+    selected_is_running = bool(active_task and active_task.task_status == "running")
     running_now = workflow_manager.agent_state == "running" and workflow_manager.active_task_id is not None
     if session.is_local_connected:
         status_info = await session.compute_browser_status()
-        cur_url = session.current_url or (active_task.current_url if running_now else None)
+        cur_url = session.current_url or (active_task.current_url if selected_is_running else None)
         browser_active = True
         shot = session.last_screenshot_path
     else:
         status_info = await browser_controller.compute_browser_status()
-        cur_url = browser_controller.current_url or (active_task.current_url if running_now else None)
+        cur_url = browser_controller.current_url or (active_task.current_url if selected_is_running else None)
         browser_active = browser_controller.is_active
         shot = await browser_controller.get_live_screenshot()
 
     cur_site = urlparse(cur_url).netloc if cur_url else None
     shot_url = f"/api/v1/agent/screenshot?agency_id={agency_id}" if shot and Path(shot).exists() else None
 
-    # Cached Neon PostgreSQL queries per workspace
+    # Cached Neon PostgreSQL queries per workspace & selected task
     from app.services.research_query import compute_dashboard_statistics, query_research_leads
     cached_s = _cached_stats.get(agency_id)
-    if not cached_s or (now - cached_s[0]) > 3.5:
+    if not cached_s or (now - cached_s[0]) > 3.0:
         try:
-            stats_val = compute_dashboard_statistics(db, agency_id=agency_id)
+            stats_val = dict(compute_dashboard_statistics(db, agency_id=agency_id))
             _cached_stats[agency_id] = (now, stats_val)
         except Exception:
-            stats_val = cached_s[1] if cached_s else {}
+            stats_val = dict(cached_s[1]) if cached_s else {}
     else:
-        stats_val = cached_s[1]
+        stats_val = dict(cached_s[1])
 
-    cached_l = _cached_leads.get(agency_id)
-    if not cached_l or (now - cached_l[0]) > 2.5:
+    task_id_for_leads = active_task.id if active_task else None
+    cached_l = _cached_leads.get(cache_key)
+    if not cached_l or (now - cached_l[0]) > 1.5:
         try:
-            # Query all deduplicated leads in workspace so the table ALWAYS displays discovered leads
-            all_leads = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=False)
-            task_id_for_leads = active_task.id if active_task else None
             if task_id_for_leads is not None:
-                # Strictly isolate leads to the active search topic so previous/unrelated research doesn't contaminate the table
-                current_task_leads = [l for l in all_leads if l.get("research_task_id") == task_id_for_leads]
-                if running_now:
-                    leads_val = current_task_leads
-                elif current_task_leads:
-                    leads_val = current_task_leads
-                else:
-                    leads_val = []
+                leads_val = query_research_leads(
+                    db=db,
+                    agency_id=agency_id,
+                    research_task_id=task_id_for_leads,
+                    filter_incomplete=False,
+                )
             else:
-                leads_val = all_leads[:50]
-            _cached_leads[agency_id] = (now, leads_val)
+                leads_val = query_research_leads(db=db, agency_id=agency_id, filter_incomplete=False)[:50]
+            _cached_leads[cache_key] = (now, leads_val)
         except Exception:
             leads_val = cached_l[1] if cached_l else []
     else:
         leads_val = cached_l[1]
+
+    # Attach exact per-task counts cleanly into stats payload
+    stats_val["task_discovered_count"] = len(leads_val)
+    stats_val["task_qualified_count"] = sum(1 for l in leads_val if l.get("qualification_status") == "Qualified")
+    stats_val["task_hosts_count"] = sum(1 for l in leads_val if l.get("host_full_name"))
+    stats_val["task_emails_count"] = sum(1 for l in leads_val if l.get("business_email"))
 
     resp = AgentStatusResponse(
         agent_state=workflow_manager.agent_state,  # type: ignore[arg-type]
@@ -233,12 +274,13 @@ async def get_agent_status(
         current_website=cur_site,
         latest_screenshot_url=shot_url,
         active_task=_task_to_summary(active_task) if active_task else None,
+        active_tasks=[_task_to_summary(t) for t in all_recent_tasks],
         recent_logs=list(reversed(logs)),
         messages=messages,
         recent_leads=leads_val,
         stats=stats_val,
     )
-    _cached_status_responses[agency_id] = (time.time(), resp)
+    _cached_status_responses[cache_key] = (time.time(), resp)
     return resp
 
 
