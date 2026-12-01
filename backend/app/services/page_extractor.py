@@ -537,11 +537,17 @@ async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) 
     if not feed_url or not feed_url.startswith("http"):
         return meta
     try:
-        resp = await client.get(feed_url, timeout=4.5)
-        if resp.status_code != 200:
-            return meta
-        # Inspect header chunk (first 40KB contains channel metadata, avoiding loading massive episode history)
-        xml_chunk = resp.text[:45000]
+        chunks: list[str] = []
+        total_len = 0
+        async with client.stream("GET", feed_url, timeout=3.5) as resp:
+            if resp.status_code != 200:
+                return meta
+            async for chunk in resp.aiter_text():
+                chunks.append(chunk)
+                total_len += len(chunk)
+                if total_len >= 36000 or "<item" in chunk:
+                    break
+        xml_chunk = "".join(chunks)[:40000]
         item_idx = xml_chunk.find("<item")
         channel_xml = xml_chunk[:item_idx] if item_idx != -1 else xml_chunk
 
@@ -591,8 +597,13 @@ async def search_itunes_podcasts(
     cleaned_q = re.sub(r"\s+", " ", cleaned_q).strip() or "Real Estate Podcast"
 
     items: list[dict[str, Any]] = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json,text/javascript,*/*;q=0.9",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
     try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(
                 "https://itunes.apple.com/search",
                 params={

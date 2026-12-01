@@ -15,7 +15,168 @@ logger = logging.getLogger(__name__)
 
 # Short in-memory cooldown timestamps to avoid hammering rate-limited/quota-exhausted endpoints
 _tavily_cooldown_until: float = 0.0
+_serper_cooldown_until: float = 0.0
+_exa_cooldown_until: float = 0.0
+_firecrawl_cooldown_until: float = 0.0
 _ddg_cooldown_until: float = 0.0
+
+
+async def _search_serper(
+    query: str,
+    max_results: int = 5,
+    include_domains: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Drop-in Google Search via Serper.dev (2,500 free queries, no credit card)."""
+    global _serper_cooldown_until
+    settings = get_settings()
+    if (
+        time.monotonic() < _serper_cooldown_until
+        or not settings.serper_api_key
+        or not settings.serper_api_key.strip()
+    ):
+        return []
+
+    effective_q = query.strip()
+    if include_domains:
+        domains_str = " OR ".join(f"site:{d.strip()}" for d in include_domains if d.strip())
+        if domains_str and "site:" not in effective_q.lower():
+            effective_q = f"{domains_str} {effective_q}"
+
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.post(
+                "https://google.serper.dev/search",
+                headers={
+                    "X-API-KEY": settings.serper_api_key.strip(),
+                    "Content-Type": "application/json",
+                },
+                json={"q": effective_q, "num": min(10, max(1, max_results))},
+            )
+            if resp.status_code == 200:
+                organic = resp.json().get("organic", [])
+                results = [
+                    {
+                        "title": item.get("title", ""),
+                        "url": item.get("link", ""),
+                        "content": item.get("snippet", ""),
+                    }
+                    for item in organic[:max_results]
+                    if item.get("link")
+                ]
+                if results:
+                    logger.info("Serper search for '%s' returned %d results", effective_q, len(results))
+                return results
+            if resp.status_code in (401, 402, 403, 429):
+                _serper_cooldown_until = time.monotonic() + 300.0
+            logger.warning("Serper search returned status %d (%s)", resp.status_code, resp.text[:120])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Serper search notice for '%s': %s", effective_q, exc)
+    return []
+
+
+async def _search_exa(
+    query: str,
+    max_results: int = 5,
+    include_domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Drop-in semantic web search via Exa.ai ($10/mo free credits, no credit card)."""
+    global _exa_cooldown_until
+    settings = get_settings()
+    if (
+        time.monotonic() < _exa_cooldown_until
+        or not settings.exa_api_key
+        or not settings.exa_api_key.strip()
+    ):
+        return []
+
+    payload: dict[str, Any] = {
+        "query": query.strip(),
+        "numResults": min(10, max(1, max_results)),
+        "type": "auto",
+        "contents": {"text": {"maxCharacters": 800}},
+    }
+    if include_domains:
+        payload["includeDomains"] = include_domains
+    if exclude_domains:
+        payload["excludeDomains"] = exclude_domains
+
+    try:
+        async with httpx.AsyncClient(timeout=7.0) as client:
+            resp = await client.post(
+                "https://api.exa.ai/search",
+                headers={
+                    "x-api-key": settings.exa_api_key.strip(),
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("results", [])
+                results = [
+                    {
+                        "title": item.get("title") or "",
+                        "url": item.get("url") or "",
+                        "content": item.get("text") or "",
+                    }
+                    for item in items[:max_results]
+                    if item.get("url")
+                ]
+                if results:
+                    logger.info("Exa search for '%s' returned %d results", query, len(results))
+                return results
+            if resp.status_code in (401, 402, 403, 429):
+                _exa_cooldown_until = time.monotonic() + 300.0
+            logger.warning("Exa search returned status %d (%s)", resp.status_code, resp.text[:120])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Exa search notice for '%s': %s", query, exc)
+    return []
+
+
+async def _search_firecrawl(
+    query: str,
+    max_results: int = 5,
+) -> list[dict[str, Any]]:
+    """Drop-in web search via Firecrawl (1,000 free credits/mo, no credit card)."""
+    global _firecrawl_cooldown_until
+    settings = get_settings()
+    if (
+        time.monotonic() < _firecrawl_cooldown_until
+        or not settings.firecrawl_api_key
+        or not settings.firecrawl_api_key.strip()
+    ):
+        return []
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                "https://api.firecrawl.dev/v1/search",
+                headers={
+                    "Authorization": f"Bearer {settings.firecrawl_api_key.strip()}",
+                    "Content-Type": "application/json",
+                },
+                json={"query": query.strip(), "limit": min(10, max(1, max_results))},
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("data", [])
+                results = [
+                    {
+                        "title": item.get("title") or "",
+                        "url": item.get("url") or "",
+                        "content": item.get("description") or item.get("markdown", "")[:600],
+                    }
+                    for item in items[:max_results]
+                    if item.get("url")
+                ]
+                if results:
+                    logger.info("Firecrawl search for '%s' returned %d results", query, len(results))
+                return results
+            if resp.status_code in (401, 402, 403, 429):
+                _firecrawl_cooldown_until = time.monotonic() + 300.0
+            logger.warning("Firecrawl search returned status %d (%s)", resp.status_code, resp.text[:120])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Firecrawl search notice for '%s': %s", query, exc)
+    return []
 
 
 async def search_web_ddg(
@@ -122,6 +283,62 @@ async def search_tavily(
         except Exception as exc:  # noqa: BLE001
             logger.warning("Tavily search notice for query '%s': %s. Falling back to resilient web discovery.", cleaned_query, exc)
 
-    # Automatic fallback: Resilient direct public web search (anti-bot-safe, zero quota limits)
-    return await search_web_ddg(cleaned_query, max_results=max_results, include_domains=include_domains)
+    # 1. Try Serper.dev (2,500 free Google SERP queries, no credit card)
+    res = await _search_serper(cleaned_query, max_results=max_results, include_domains=include_domains)
+    if res:
+        return res
+
+    # 2. Try Exa.ai ($10/mo free credits, no credit card)
+    res = await _search_exa(cleaned_query, max_results=max_results, include_domains=include_domains, exclude_domains=exclude_domains)
+    if res:
+        return res
+
+    # 3. Try Firecrawl (1,000 free credits/mo, no credit card)
+    res = await _search_firecrawl(cleaned_query, max_results=max_results)
+    if res:
+        return res
+
+    # 4. Zero-key free fallback: Public web search (DDG)
+    ddg_res = await search_web_ddg(cleaned_query, max_results=max_results, include_domains=include_domains)
+    if ddg_res:
+        return ddg_res
+
+    # 5. Zero-key cloud-safe fallback: YouTube InnerTube / Apple Podcasts RSS
+    lower_q = cleaned_query.lower()
+    if "youtube.com" in lower_q or "youtube channel" in lower_q:
+        try:
+            from app.services.page_extractor import search_youtube_http
+            yt_q = re.sub(r"site:\S+", "", cleaned_query).strip()
+            yt_items = await search_youtube_http(yt_q, max_results=max_results)
+            return [
+                {
+                    "title": item.get("channel_name") or item.get("title") or "",
+                    "url": item.get("channel_url") or item.get("video_url") or "",
+                    "content": f"{item.get('title', '')} {item.get('description', '')}".strip(),
+                }
+                for item in yt_items
+                if (item.get("channel_url") or item.get("video_url"))
+            ]
+        except Exception:
+            pass
+    elif "linkedin.com" not in lower_q and ("podcast" in lower_q or "host" in lower_q):
+        try:
+            from app.services.page_extractor import search_itunes_podcasts
+            clean_it_q = re.sub(r'site:\S+|["\']|\b(contact|email|inquiries|host|channel|founder|interviews|episodes)\b', "", cleaned_query, flags=re.IGNORECASE)
+            clean_it_q = re.sub(r"\s+", " ", clean_it_q).strip()
+            if clean_it_q:
+                it_items = await search_itunes_podcasts(clean_it_q, max_results=max_results)
+                return [
+                    {
+                        "title": f"{it.get('podcast_name', '')} - Hosted by {it.get('rss_host_name', '')}".strip(" -"),
+                        "url": it.get("official_website") or it.get("post_url") or "",
+                        "content": it.get("post_caption") or "",
+                    }
+                    for it in it_items
+                    if (it.get("official_website") or it.get("post_url"))
+                ]
+        except Exception:
+            pass
+
+    return []
 

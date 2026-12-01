@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     gemini_api_key: Optional[str] = Field(default=None, alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.8-flash", alias="GEMINI_MODEL")
     tavily_api_key: Optional[str] = Field(default=None, alias="TAVILY_API_KEY")
+    serper_api_key: Optional[str] = Field(default=None, alias="SERPER_API_KEY")
+    exa_api_key: Optional[str] = Field(default=None, alias="EXA_API_KEY")
+    firecrawl_api_key: Optional[str] = Field(default=None, alias="FIRECRAWL_API_KEY")
     database_url: Optional[str] = Field(default=None, alias="DATABASE_URL")
     apollo_api_key: Optional[str] = Field(default=None, alias="APOLLO_API_KEY")
 
