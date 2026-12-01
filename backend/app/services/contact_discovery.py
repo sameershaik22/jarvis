@@ -203,14 +203,17 @@ async def discover_host_contacts(
         elif get_settings().environment != "test":
             # Low-memory direct HTTP fetch (Zero-RAM Cloud Mode)
             headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
             }
             try:
                 async with httpx.AsyncClient(timeout=4.0, follow_redirects=True, headers=headers) as client:
-                    resp = await client.get(youtube_channel_url.rstrip("/"))
-                    if resp.status_code == 200:
-                        yt_html = resp.text
+                    for yt_target in (youtube_channel_url.rstrip("/") + "/about", youtube_channel_url.rstrip("/")):
+                        resp = await client.get(yt_target)
+                        if resp.status_code == 200 and ("ytInitialData" in resp.text or "channelMetadataRenderer" in resp.text):
+                            yt_html = resp.text
+                            break
             except Exception as exc:
                 logger.debug("YouTube channel HTTP about fetch notice: %s", exc)
 

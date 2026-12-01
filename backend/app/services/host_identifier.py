@@ -114,6 +114,16 @@ async def identify_podcast_host(
         host_name = None
     confidence = int((ai_entities or {}).get("host_confidence") or 0)
 
+    # Check direct publisher/RSS host name (e.g. 'Kathy Fettke / RealWealth' or 'David Lecko, Ryan Haywood')
+    rss_host = post_data.get("rss_host_name")
+    if not host_name and rss_host:
+        for seg in re.split(r"[/,|&\n]+|\band\b", str(rss_host)):
+            cand = re.sub(r"\s+", " ", seg).strip()
+            if cand and cand.lower() not in guest_names and is_valid_person_name(cand, podcast_name):
+                host_name = cand
+                confidence = 86
+                break
+
     if not host_name:
         for pat in HOST_PATTERNS:
             m = pat.search(caption)

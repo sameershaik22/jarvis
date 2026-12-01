@@ -563,6 +563,32 @@ class ResearchWorkflowManager:
         if qa.qualification_status == "Rejected":
             return {"post_id": post.id, "status": "Rejected", "is_new": is_new}
 
+        # Phase 1 Immediate Save: persist discovered podcast right away so it streams live to the dashboard
+        initial_pod_name = (post_data.get("podcast_name") or post.posting_account or "Podcast Show").strip()
+        initial_orig_url = post_data.get("video_url") or post_data.get("official_website") or post_data.get("post_url")
+        initial_podcast = upsert_podcast(
+            db=db,
+            linkedin_post_id=post.id,
+            host_id=None,
+            podcast_name=initial_pod_name,
+            episode_title=post_data.get("episode_title"),
+            original_podcast_url=initial_orig_url,
+            youtube_channel_name=post.posting_account,
+            youtube_channel_url=post_data.get("youtube_channel_url"),
+            discovery_method="stream_discovery",
+            confidence_score=65,
+            manual_review_required=True,
+            research_notes="Discovered lead streaming live; enriching host & business contacts.",
+            agency_id=agency_id,
+        )
+        db.commit()
+        try:
+            from app.api.v1.agent import invalidate_agent_cache
+            invalidate_agent_cache(agency_id)
+            await self.events.publish({"type": "lead_discovered", "task_id": task_id, "channel": initial_pod_name})
+        except Exception:
+            pass
+
         # Extract podcast & host AI reasoning if OpenAI configured
         comments_text = "\n".join(post_data.get("comments") or [])
         ai_entities = await ai_planner.extract_podcast_and_host_entities(
@@ -1076,7 +1102,49 @@ class ResearchWorkflowManager:
                         except Exception as li_err:
                             logger.warning("Cloud LinkedIn search encountered error: %s", li_err)
 
-                    # 3. Augmented discovery via Tavily if candidates are low
+                    # 3. Cloud Podcast Directory & RSS Discovery (Apple Podcasts API + RSS Feed Metadata - 100% Cloud-Reliable)
+                    if not is_stop():
+                        try:
+                            from app.services.page_extractor import search_itunes_podcasts
+                            kw_lower = keyword.lower()
+                            country_code = "US"
+                            if "in uk" in kw_lower or "uk based" in kw_lower:
+                                country_code = "GB"
+                            elif "in india" in kw_lower:
+                                country_code = "IN"
+                            elif "in canada" in kw_lower:
+                                country_code = "CA"
+
+                            itunes_offset = ((cycle - 1) % 5) * 6
+                            await self._log(
+                                task_id,
+                                "podcast_directory",
+                                "search",
+                                f"Scanning Podcast Directory & RSS feeds for '{current_kw}' (cycle {cycle})...",
+                                progress=min(95, 24 + (cycle % 12) * 5),
+                            )
+                            it_results = await search_itunes_podcasts(current_kw, max_results=8, country=country_code, offset=itunes_offset)
+                            if len(it_results) < 3:
+                                broad_results = await search_itunes_podcasts(keyword, max_results=8, country=country_code, offset=(cycle - 1) * 6)
+                                it_results.extend(broad_results)
+
+                            for item in it_results:
+                                post_u = item.get("post_url")
+                                if not post_u or post_u in seen_urls:
+                                    continue
+                                pod_n = (item.get("podcast_name") or "").strip()
+                                clean_pod = re.sub(r"[^\w\s]", "", pod_n.lower()).strip()
+                                if clean_pod and len(clean_pod) >= 4 and (clean_pod in seen_channel_names or clean_pod in seen_podcast_names):
+                                    continue
+                                seen_urls.add(post_u)
+                                if clean_pod:
+                                    seen_channel_names.add(clean_pod)
+                                    seen_podcast_names.add(clean_pod)
+                                batch_candidates.append(item)
+                        except Exception as it_err:
+                            logger.debug("Podcast directory discovery notice: %s", it_err)
+
+                    # 4. Augmented discovery via Tavily if candidates are still low
                     if len(batch_candidates) < 3 and not is_stop():
                         try:
                             from app.services.tavily_search import search_tavily

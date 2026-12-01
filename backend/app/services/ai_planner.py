@@ -15,10 +15,15 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+_gemini_cooldown_until: float = 0.0
+
 
 def _call_gemini_sync(
     prompt: str, inline_parts: list[dict[str, Any]] | None = None, json_mode: bool = True
 ) -> dict[str, Any] | None:
+    global _gemini_cooldown_until
+    if time.monotonic() < _gemini_cooldown_until:
+        return None
     settings = get_settings()
     if settings.environment == "test" or not settings.gemini_api_key or not settings.gemini_api_key.strip():
         return None
@@ -37,7 +42,7 @@ def _call_gemini_sync(
     )
     for attempt in range(1):
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=4.5) as resp:
                 data = json.loads(resp.read().decode())
                 cand = data.get("candidates", [])
                 if cand:
@@ -47,7 +52,8 @@ def _call_gemini_sync(
                         return json.loads(text_out)
                     return {"text": text_out}
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Gemini call attempt %d error: %s", attempt + 1, exc)
+            _gemini_cooldown_until = time.monotonic() + 300.0
+            logger.warning("Gemini call attempt %d error: %s (cooling down 300s)", attempt + 1, exc)
     return None
 
 

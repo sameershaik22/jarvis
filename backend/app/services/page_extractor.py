@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import html as html_lib
 import json
 import logging
 import re
@@ -263,6 +265,73 @@ def parse_linkedin_posts_from_html(html: str, keyword: str = "Real Estate Podcas
     return posts
 
 
+def _extract_yt_results_from_data(data: Any, seen: set[str] | None = None) -> list[dict[str, Any]]:
+    """Walk YouTube ytInitialData or InnerTube JSON payload for videoRenderer and channelRenderer items."""
+    if not data:
+        return []
+    results: list[dict[str, Any]] = []
+    seen_set = seen if seen is not None else set()
+
+    def walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            if "videoRenderer" in obj:
+                vr = obj["videoRenderer"]
+                vid = vr.get("videoId")
+                title = ""
+                if "title" in vr and "runs" in vr["title"]:
+                    title = "".join(x.get("text", "") for x in vr["title"]["runs"])
+                ch_name = ""
+                ch_url = ""
+                if "ownerText" in vr and "runs" in vr["ownerText"]:
+                    ch_name = vr["ownerText"]["runs"][0].get("text", "")
+                    nav = vr["ownerText"]["runs"][0].get("navigationEndpoint", {})
+                    base_url = nav.get("browseEndpoint", {}).get("canonicalBaseUrl", "")
+                    if base_url:
+                        ch_url = f"https://www.youtube.com{base_url}"
+                desc = ""
+                if "detailedMetadataSnippets" in vr:
+                    for snip in vr["detailedMetadataSnippets"]:
+                        desc += "".join(x.get("text", "") for x in snip.get("snippetText", {}).get("runs", []))
+                v_url = canonicalize_url(f"https://www.youtube.com/watch?v={vid}") if vid else None
+                if v_url and v_url not in seen_set:
+                    seen_set.add(v_url)
+                    results.append({
+                        "title": title,
+                        "video_url": v_url,
+                        "channel_name": ch_name or title,
+                        "channel_url": canonicalize_url(ch_url) if ch_url else v_url,
+                        "description": desc,
+                        "is_channel": False,
+                    })
+            elif "channelRenderer" in obj:
+                cr = obj["channelRenderer"]
+                title = cr.get("title", {}).get("simpleText", "")
+                nav = cr.get("navigationEndpoint", {})
+                base_url = nav.get("browseEndpoint", {}).get("canonicalBaseUrl", "")
+                ch_url = canonicalize_url(f"https://www.youtube.com{base_url}") if base_url else ""
+                if ch_url and ch_url not in seen_set:
+                    seen_set.add(ch_url)
+                    desc_runs = cr.get("descriptionSnippet", {}).get("runs", [])
+                    desc_txt = "".join(r.get("text", "") for r in desc_runs) if desc_runs else ""
+                    results.append({
+                        "title": f"{title} Podcast Channel",
+                        "video_url": ch_url,
+                        "channel_name": title,
+                        "channel_url": ch_url,
+                        "description": desc_txt,
+                        "is_channel": True,
+                    })
+            else:
+                for v in obj.values():
+                    walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+
+    walk(data)
+    return results
+
+
 def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
     if not html:
         return []
@@ -286,60 +355,7 @@ def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
             except Exception:
                 data = None
             if data:
-                def walk(obj: Any) -> None:
-                    if isinstance(obj, dict):
-                        if "videoRenderer" in obj:
-                            vr = obj["videoRenderer"]
-                            vid = vr.get("videoId")
-                            title = ""
-                            if "title" in vr and "runs" in vr["title"]:
-                                title = "".join(x.get("text", "") for x in vr["title"]["runs"])
-                            ch_name = ""
-                            ch_url = ""
-                            if "ownerText" in vr and "runs" in vr["ownerText"]:
-                                ch_name = vr["ownerText"]["runs"][0].get("text", "")
-                                nav = vr["ownerText"]["runs"][0].get("navigationEndpoint", {})
-                                base_url = nav.get("browseEndpoint", {}).get("canonicalBaseUrl", "")
-                                if base_url:
-                                    ch_url = f"https://www.youtube.com{base_url}"
-                            desc = ""
-                            if "detailedMetadataSnippets" in vr:
-                                for snip in vr["detailedMetadataSnippets"]:
-                                    desc += "".join(x.get("text", "") for x in snip.get("snippetText", {}).get("runs", []))
-                            v_url = canonicalize_url(f"https://www.youtube.com/watch?v={vid}") if vid else None
-                            if v_url and v_url not in seen:
-                                seen.add(v_url)
-                                results.append({
-                                    "title": title,
-                                    "video_url": v_url,
-                                    "channel_name": ch_name or title,
-                                    "channel_url": canonicalize_url(ch_url) if ch_url else v_url,
-                                    "description": desc,
-                                    "is_channel": False,
-                                })
-                        elif "channelRenderer" in obj:
-                            cr = obj["channelRenderer"]
-                            title = cr.get("title", {}).get("simpleText", "")
-                            nav = cr.get("navigationEndpoint", {})
-                            base_url = nav.get("browseEndpoint", {}).get("canonicalBaseUrl", "")
-                            ch_url = canonicalize_url(f"https://www.youtube.com{base_url}") if base_url else ""
-                            if ch_url and ch_url not in seen:
-                                seen.add(ch_url)
-                                results.append({
-                                    "title": f"{title} Podcast Channel",
-                                    "video_url": ch_url,
-                                    "channel_name": title,
-                                    "channel_url": ch_url,
-                                    "description": cr.get("descriptionSnippet", {}).get("runs", [{}])[0].get("text", ""),
-                                    "is_channel": True,
-                                })
-                        else:
-                            for v in obj.values():
-                                walk(v)
-                    elif isinstance(obj, list):
-                        for item in obj:
-                            walk(item)
-                walk(data)
+                results.extend(_extract_yt_results_from_data(data, seen))
 
     if results:
         return results[:20]
@@ -449,15 +465,55 @@ def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
 
 
 async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = "relevance") -> list[dict[str, Any]]:
-    """Fast, low-memory direct YouTube search via HTTP without headless Chromium.
+    """Fast, low-memory direct YouTube search via InnerTube JSON API and HTTP fallback.
 
-    Extracts genuine YouTube video and channel cards directly from YouTube initial data.
+    Works reliably across cloud datacenter IPs without headless Chromium.
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
+    cleaned_q = query.strip()
+    if not cleaned_q:
+        return []
+
+    # 1. Try YouTube InnerTube JSON API directly (bypasses HTML consent interstitials)
+    innertube_payload: dict[str, Any] = {
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20240401.00.00",
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "query": cleaned_q,
     }
-    encoded = "+".join(query.strip().split())
+    if sort_by == "recent":
+        innertube_payload["params"] = "CAI%3D"
+    elif sort_by == "channel":
+        innertube_payload["params"] = "EgIQAg%3D%3D"
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            it_resp = await client.post(
+                "https://www.youtube.com/youtubei/v1/search",
+                json=innertube_payload,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    "Content-Type": "application/json",
+                },
+            )
+            if it_resp.status_code == 200:
+                parsed_it = _extract_yt_results_from_data(it_resp.json())
+                if parsed_it:
+                    return parsed_it[:max_results]
+    except Exception as exc:
+        logger.debug("YouTube InnerTube search notice for '%s': %s", cleaned_q, exc)
+
+    # 2. Fallback to standard YouTube results HTML with EU/cloud consent cookies
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
+    }
+    encoded = "+".join(cleaned_q.split())
     sp_param = ""
     if sort_by == "recent":
         sp_param = "&sp=CAI%253D"
@@ -465,14 +521,152 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
         sp_param = "&sp=EgIQAg%253D%253D"
     url = f"https://www.youtube.com/results?search_query={encoded}{sp_param}"
     try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 parsed = parse_youtube_search_results_from_html(resp.text)
                 return parsed[:max_results]
     except Exception as exc:
-        logger.debug("search_youtube_http notice for '%s': %s", query, exc)
+        logger.debug("search_youtube_http notice for '%s': %s", cleaned_q, exc)
     return []
+
+
+async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) -> dict[str, Any]:
+    """Fetch public podcast RSS XML feed to extract verified host/owner name, email, website, and social links."""
+    meta: dict[str, Any] = {"emails": [], "owner_name": None, "website": None, "description": "", "social_urls": []}
+    if not feed_url or not feed_url.startswith("http"):
+        return meta
+    try:
+        resp = await client.get(feed_url, timeout=4.5)
+        if resp.status_code != 200:
+            return meta
+        # Inspect header chunk (first 40KB contains channel metadata, avoiding loading massive episode history)
+        xml_chunk = resp.text[:45000]
+        item_idx = xml_chunk.find("<item")
+        channel_xml = xml_chunk[:item_idx] if item_idx != -1 else xml_chunk
+
+        m_email = re.search(r"<itunes:email>\s*<!\[CDATA\[(.*?)\]\]>\s*</itunes:email>|<itunes:email>(.*?)</itunes:email>", channel_xml, re.IGNORECASE | re.DOTALL)
+        if m_email:
+            raw_em = (m_email.group(1) or m_email.group(2) or "").strip()
+            for em in extract_emails_from_text(raw_em):
+                if em not in meta["emails"]:
+                    meta["emails"].append(em)
+
+        m_owner = re.search(r"<itunes:owner>.*?<itunes:name>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</itunes:name>", channel_xml, re.IGNORECASE | re.DOTALL)
+        if m_owner:
+            meta["owner_name"] = html_lib.unescape(m_owner.group(1).strip())
+
+        m_link = re.search(r"<link>(?:<!\[CDATA\[)?(https?://[^<\]]+)(?:\]\]>)?</link>", channel_xml, re.IGNORECASE)
+        if m_link:
+            raw_link = html_lib.unescape(m_link.group(1).strip())
+            if is_safe_company_website(raw_link):
+                meta["website"] = canonicalize_url(raw_link)
+
+        m_desc = re.search(r"<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>", channel_xml, re.IGNORECASE | re.DOTALL)
+        desc_raw = html_lib.unescape(BeautifulSoup(m_desc.group(1), "lxml").get_text(" ", strip=True)) if m_desc else ""
+        meta["description"] = desc_raw[:800]
+
+        for em in extract_emails_from_text(channel_xml):
+            if em not in meta["emails"]:
+                meta["emails"].append(em)
+
+        for u in extract_urls_from_text(channel_xml):
+            lower_u = u.lower()
+            if any(d in lower_u for d in ("youtube.com/@", "youtube.com/channel/", "youtube.com/c/", "linkedin.com/in/", "linkedin.com/company/")):
+                if u not in meta["social_urls"]:
+                    meta["social_urls"].append(u)
+    except Exception as exc:
+        logger.debug("RSS metadata fetch notice for '%s': %s", feed_url, exc)
+    return meta
+
+
+async def search_itunes_podcasts(
+    query: str,
+    max_results: int = 12,
+    country: str = "US",
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Query Apple Podcasts / iTunes Search API and enrich with RSS feed owner/email/website metadata."""
+    cleaned_q = re.sub(r"\b(latest|top|best|new|recent|2025|2026|in\s+us|in\s+usa|us\s+based|channel|channels|episodes?)\b", "", query, flags=re.IGNORECASE)
+    cleaned_q = re.sub(r"\s+", " ", cleaned_q).strip() or "Real Estate Podcast"
+
+    items: list[dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://itunes.apple.com/search",
+                params={
+                    "term": cleaned_q,
+                    "media": "podcast",
+                    "entity": "podcast",
+                    "country": country,
+                    "limit": min(50, max_results + offset),
+                },
+            )
+            if resp.status_code == 200:
+                raw_results = resp.json().get("results", [])
+                sliced = raw_results[offset : offset + max_results] if offset < len(raw_results) else raw_results[:max_results]
+                if not sliced:
+                    return []
+
+                # Concurrently inspect RSS feeds for up to 8 shows to extract host, website, and business email
+                rss_tasks = [
+                    _fetch_podcast_rss_metadata(client, r.get("feedUrl", ""))
+                    for r in sliced[:8]
+                ]
+                rss_metas = await asyncio.gather(*rss_tasks, return_exceptions=True)
+
+                for idx, r in enumerate(sliced):
+                    pod_name = (r.get("collectionName") or r.get("trackName") or "").strip()
+                    artist = (r.get("artistName") or "").strip()
+                    apple_url = canonicalize_url(r.get("collectionViewUrl") or r.get("trackViewUrl"))
+                    feed_url = r.get("feedUrl")
+                    if not pod_name:
+                        continue
+
+                    rss_meta = rss_metas[idx] if idx < len(rss_metas) and isinstance(rss_metas[idx], dict) else {}
+                    emails = rss_meta.get("emails") or []
+                    website = rss_meta.get("website")
+                    owner_name = rss_meta.get("owner_name")
+                    desc = rss_meta.get("description") or ""
+                    social_urls = rss_meta.get("social_urls") or []
+
+                    yt_ch = next((u for u in social_urls if "youtube.com" in u.lower()), None)
+                    li_url = next((u for u in social_urls if "linkedin.com/in/" in u.lower()), None)
+                    ext_urls = [u for u in [website, apple_url, yt_ch, li_url, *social_urls] if u]
+
+                    host_candidate = artist or owner_name
+                    caption_parts = [f"{pod_name} Podcast"]
+                    if host_candidate:
+                        caption_parts.append(f"Hosted by {host_candidate}.")
+                    if desc:
+                        caption_parts.append(desc[:400])
+                    if emails:
+                        caption_parts.append(f"Contact: {', '.join(emails[:2])}")
+
+                    items.append({
+                        "post_url": apple_url or website or feed_url,
+                        "post_caption": " ".join(caption_parts),
+                        "posting_account": host_candidate or pod_name,
+                        "posting_account_url": li_url or website or apple_url,
+                        "video_url": yt_ch,
+                        "has_video_element": True,
+                        "published_label": "Apple Podcasts",
+                        "keywords_matched": [cleaned_q, "podcast"],
+                        "external_urls": list(dict.fromkeys(ext_urls)),
+                        "comments": [],
+                        "youtube_channel_url": yt_ch,
+                        "podcast_name": pod_name,
+                        "episode_title": f"{pod_name} — Official Show",
+                        "rss_host_name": host_candidate,
+                        "rss_emails": emails,
+                        "official_website": website,
+                        "host_linkedin_url": li_url,
+                        "is_podcast_source": True,
+                    })
+    except Exception as exc:
+        logger.debug("search_itunes_podcasts notice for '%s': %s", cleaned_q, exc)
+    return items
 
 
 def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]:
