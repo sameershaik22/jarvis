@@ -25,6 +25,10 @@ services:
         sync: false
       - key: TAVILY_API_KEY
         sync: false
+      - key: SERPER_API_KEY
+        sync: false
+      - key: EXA_API_KEY
+        sync: false
       - key: APOLLO_API_KEY
         sync: false
 
