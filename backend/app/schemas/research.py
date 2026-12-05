@@ -20,9 +20,14 @@ class LeadRecordOut(BaseModel):
     episode_title: str | None = None
     linkedin_post_url: str | None = None
     video_posting_date: str | None = None
+    last_upload: str | None = None
+    subscribers: str | None = None
+    video_link: str | None = None
+    linkedin_links: str | None = None
     youtube_channel_name: str | None = None
     youtube_channel_url: str | None = None
     original_podcast_url: str | None = None
+    search_keyword: str | None = None
 
     host_full_name: str | None = None
     host_designation: str | None = None

@@ -49,6 +49,10 @@ EXCEL_COLUMNS: list[tuple[str, str]] = [
     ("Research Date", "research_date"),
     ("Research Notes", "research_notes"),
     ("Search Keyword / Niche", "search_keyword"),
+    ("Last Upload", "last_upload"),
+    ("Subscribers", "subscribers"),
+    ("Video Link", "video_link"),
+    ("LinkedIn Links", "linkedin_links"),
 ]
 
 URL_FIELDS = {
@@ -59,6 +63,8 @@ URL_FIELDS = {
     "company_linkedin_url",
     "company_website",
     "contact_source_url",
+    "video_link",
+    "linkedin_links",
 }
 
 STATUS_FIELDS = {
@@ -125,10 +131,19 @@ def _write_leads_worksheet(ws: Any, rows: list[dict[str, Any]]) -> None:
                 cell.number_format = "yyyy-mm-dd"
                 cell.font = body_font
             elif key in URL_FIELDS and _is_safe_http_url(raw_val):
-                safe_url = str(raw_val).strip()
-                cell.value = sanitize_spreadsheet_cell(safe_url)
-                cell.hyperlink = safe_url
-                cell.font = link_font
+                raw_str = str(raw_val).strip()
+                if " | " in raw_str:
+                    first_url = raw_str.split(" | ")[0].strip()
+                    cell.value = sanitize_spreadsheet_cell(raw_str)
+                    if _is_safe_http_url(first_url):
+                        cell.hyperlink = first_url
+                        cell.font = link_font
+                    else:
+                        cell.font = body_font
+                else:
+                    cell.value = sanitize_spreadsheet_cell(raw_str)
+                    cell.hyperlink = raw_str
+                    cell.font = link_font
             else:
                 cell.value = sanitize_spreadsheet_cell(raw_val)
                 cell.font = body_font

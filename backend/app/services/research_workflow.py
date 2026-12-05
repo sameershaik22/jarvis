@@ -26,7 +26,10 @@ from app.services.page_extractor import (
     build_linkedin_video_search_url,
     build_youtube_search_url,
     canonicalize_url,
+    fetch_youtube_channel_metrics,
+    is_active_within_days,
     parse_linkedin_posts_from_html,
+    parse_upload_date,
     parse_youtube_search_results_from_html,
 )
 from app.services.persistence import (
@@ -693,6 +696,50 @@ class ResearchWorkflowManager:
             browser=active_b if allow_live_browser else None,
             allow_live_search=allow_live_browser,
         )
+
+        # Enrich YouTube subscriber count, last upload, latest video link, & LinkedIn links if newly resolved
+        if (
+            get_settings().environment != "test"
+            and orig_res.youtube_channel_url
+            and (not post.published_at or not (post.raw_metadata or {}).get("subscriber_count") or not post.video_url)
+        ):
+            try:
+                yt_metrics = await fetch_youtube_channel_metrics(
+                    orig_res.youtube_channel_url,
+                    video_url=post.video_url or (
+                        orig_res.original_podcast_url
+                        if orig_res.original_podcast_url and "watch?v=" in orig_res.original_podcast_url
+                        else None
+                    ),
+                )
+                meta_copy = dict(post.raw_metadata or {})
+                if yt_metrics.get("subscriber_count"):
+                    meta_copy["subscriber_count"] = yt_metrics["subscriber_count"]
+                if yt_metrics.get("last_upload_at"):
+                    post.published_at = yt_metrics["last_upload_at"]
+                    meta_copy["last_upload_iso"] = yt_metrics["last_upload_at"].isoformat()
+                if yt_metrics.get("last_upload_label"):
+                    post.published_label = yt_metrics["last_upload_label"]
+                    meta_copy["last_upload_label"] = yt_metrics["last_upload_label"]
+                if yt_metrics.get("latest_video_url") and not post.video_url:
+                    post.video_url = yt_metrics["latest_video_url"]
+                    meta_copy["latest_video_url"] = yt_metrics["latest_video_url"]
+                    if not orig_res.original_podcast_url:
+                        orig_res.original_podcast_url = yt_metrics["latest_video_url"]
+                if yt_metrics.get("linkedin_urls"):
+                    li_list = list(dict.fromkeys([*(meta_copy.get("linkedin_urls") or []), *yt_metrics["linkedin_urls"]]))
+                    meta_copy["linkedin_urls"] = li_list
+                    ext_list = list(dict.fromkeys([*(post_data.get("external_urls") or []), *yt_metrics["linkedin_urls"]]))
+                    post_data["external_urls"] = ext_list
+                if yt_metrics.get("emails"):
+                    post_data["rss_emails"] = list(dict.fromkeys([*(post_data.get("rss_emails") or []), *yt_metrics["emails"]]))
+                if yt_metrics.get("host_candidate") and not post_data.get("rss_host_name"):
+                    post_data["rss_host_name"] = yt_metrics["host_candidate"]
+                post.raw_metadata = meta_copy
+                db.flush()
+            except Exception as enrich_err:
+                logger.debug("Post channel enrichment notice: %s", enrich_err)
+
         host_res = await identify_podcast_host(
             post_data=post_data,
             podcast_name=orig_res.podcast_name,
@@ -899,6 +946,24 @@ class ResearchWorkflowManager:
             if c.source_url:
                 add_evidence(db, task_id, "contact", c_obj.id, c.source_url, c.source_type, c.notes, agency_id=agency_id)
 
+        # Consolidate all verified LinkedIn & video links in post metadata for Excel/Dashboard display
+        final_meta = dict(post.raw_metadata or {})
+        li_collected = [u for u in (final_meta.get("linkedin_urls") or []) if u]
+        for cand_li in (
+            post.post_url if (post.post_url and "linkedin.com" in post.post_url.lower()) else None,
+            comp_res.host_linkedin_url or host_res.host_linkedin_url,
+            comp_res.company_linkedin_url,
+        ):
+            if cand_li:
+                c_li = canonicalize_url(cand_li) or cand_li
+                if c_li not in li_collected:
+                    li_collected.append(c_li)
+        if li_collected:
+            final_meta["linkedin_urls"] = li_collected
+        if post.video_url and not final_meta.get("latest_video_url"):
+            final_meta["latest_video_url"] = post.video_url
+        post.raw_metadata = final_meta
+
         if qa.qualification_status == "Qualified" and not (orig_res.manual_review_required or ver.manual_review_required):
             final_stage = "Qualified"
         elif primary_contact and primary_contact.email and qa.qualification_status == "Qualified":
@@ -1017,6 +1082,58 @@ class ResearchWorkflowManager:
             seen_podcast_names: set[str] = set()
             seen_emails: set[str] = set()
             seen_host_names: set[str] = set()
+            yt_channel_cache: dict[str, dict[str, Any]] = {}
+            active_max_days = max(1, int(getattr(settings, "research_active_max_days", 31) or 31))
+
+            def _yt_item_to_candidate(y: dict[str, Any], kw_label: str) -> dict[str, Any] | None:
+                candidate_url = y.get("video_url") or y.get("channel_url")
+                if not candidate_url or candidate_url in seen_urls:
+                    return None
+                if "/shorts/" in str(candidate_url):
+                    return None
+                pub_raw = y.get("published_at") or y.get("published_time")
+                is_active, pub_dt, pub_norm, age_days = is_active_within_days(pub_raw, max_days=active_max_days)
+                if not is_active:
+                    return None
+                ch_name = (y.get("channel_name") or y.get("title") or kw_label).strip()
+                clean_ch = re.sub(r"[^\w\s]", "", ch_name.lower()).strip() if ch_name else ""
+                ch_u = canonicalize_url(y.get("channel_url")) or ""
+                clean_chu = ch_u.lower().rstrip("/") if ch_u else ""
+
+                if clean_chu and clean_chu in seen_channel_urls:
+                    return None
+                if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
+                    if clean_ch in seen_channel_names or clean_ch in seen_podcast_names:
+                        return None
+
+                seen_urls.add(candidate_url)
+                if clean_chu:
+                    seen_channel_urls.add(clean_chu)
+                if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
+                    seen_channel_names.add(clean_ch)
+
+                pub_lbl = y.get("published_time") or pub_norm or "YouTube"
+                return {
+                    "post_url": candidate_url,
+                    "post_caption": f"{y.get('title', '')} - {kw_label} by {ch_name}. {y.get('description', '')}".strip(),
+                    "posting_account": ch_name,
+                    "posting_account_url": y.get("channel_url"),
+                    "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
+                    "has_video_element": True,
+                    "published_at": pub_dt,
+                    "published_label": pub_lbl,
+                    "last_upload_at": pub_dt,
+                    "last_upload_label": y.get("published_time") or pub_norm,
+                    "age_days": age_days if age_days is not None else y.get("age_days"),
+                    "subscriber_count": y.get("subscriber_count"),
+                    "duration_label": y.get("duration_label"),
+                    "keywords_matched": [kw_label, "podcast"],
+                    "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
+                    "comments": [],
+                    "youtube_channel_url": y.get("channel_url"),
+                    "podcast_name": ch_name,
+                    "episode_title": y.get("title"),
+                }
 
             while not is_stop():
                 if not await self._wait_if_paused(task_id, ctx) or is_stop() or is_stopped_in_db():
@@ -1027,14 +1144,13 @@ class ResearchWorkflowManager:
                 cycle += 1
                 batch_candidates: list[dict[str, Any]] = []
 
-                # 1. YouTube Discovery (Dedicated YouTube Tab in Chrome if active, or high-speed Zero-RAM HTTP search)
+                # 1. YouTube Discovery (Bias strongly toward recent active uploads within the last month)
                 cycle_mod = (cycle - 1) % 6
-                sort_mode = "relevance"
+                sort_mode = "recent"
                 if cycle_mod == 0:
                     yt_query = f"{current_kw} podcast" if "podcast" not in current_kw.lower() else current_kw
                 elif cycle_mod == 1:
-                    yt_query = f"Latest {current_kw} 2026"
-                    sort_mode = "recent"
+                    yt_query = f"Latest {current_kw} {datetime.now(timezone.utc).year}"
                 elif cycle_mod == 2:
                     yt_query = f"Top {current_kw} podcast channel"
                     sort_mode = "channel"
@@ -1042,16 +1158,16 @@ class ResearchWorkflowManager:
                     yt_query = f"Best {current_kw} podcast host interview"
                 elif cycle_mod == 4:
                     yt_query = f"{current_kw} founder podcast show"
-                    sort_mode = "recent"
                 else:
                     yt_query = f"{current_kw} podcast episode"
+                    sort_mode = "relevance"
 
                 yt_search_url = build_youtube_search_url(yt_query, sort_by=sort_mode)
                 await self._log(
                     task_id,
                     "youtube_search",
                     "navigate",
-                    f"Searching YouTube for '{yt_query}' (cycle {cycle})...",
+                    f"Searching YouTube (active <= {active_max_days}d) for '{yt_query}' (cycle {cycle})...",
                     url=yt_search_url,
                     progress=min(95, 20 + (cycle % 12) * 5),
                 )
@@ -1064,42 +1180,9 @@ class ResearchWorkflowManager:
                             yt_html = await active_browser.get_html()
                             yt_results = parse_youtube_search_results_from_html(yt_html)
                             for y in yt_results:
-                                candidate_url = y.get("video_url") or y.get("channel_url")
-                                if not candidate_url or candidate_url in seen_urls:
-                                    continue
-                                ch_name = (y.get("channel_name") or y.get("title") or current_kw).strip()
-                                clean_ch = re.sub(r"[^\w\s]", "", ch_name.lower()).strip() if ch_name else ""
-                                ch_u = canonicalize_url(y.get("channel_url")) or ""
-                                clean_chu = ch_u.lower().rstrip("/") if ch_u else ""
-
-                                # Skip if this channel or podcast was already discovered
-                                if clean_chu and clean_chu in seen_channel_urls:
-                                    continue
-                                if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
-                                    if clean_ch in seen_channel_names or clean_ch in seen_podcast_names:
-                                        continue
-
-                                seen_urls.add(candidate_url)
-                                if clean_chu:
-                                    seen_channel_urls.add(clean_chu)
-                                if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
-                                    seen_channel_names.add(clean_ch)
-
-                                batch_candidates.append({
-                                    "post_url": candidate_url,
-                                    "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}",
-                                    "posting_account": ch_name,
-                                    "posting_account_url": y.get("channel_url"),
-                                    "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
-                                    "has_video_element": True,
-                                    "published_label": "YouTube",
-                                    "keywords_matched": [current_kw, "podcast"],
-                                    "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
-                                    "comments": [],
-                                    "youtube_channel_url": y.get("channel_url"),
-                                    "podcast_name": ch_name,
-                                    "episode_title": y.get("title"),
-                                })
+                                cand = _yt_item_to_candidate(y, current_kw)
+                                if cand:
+                                    batch_candidates.append(cand)
                     except Exception as yt_err:
                         logger.warning("YouTube search step encountered error: %s", yt_err)
                 else:
@@ -1108,42 +1191,9 @@ class ResearchWorkflowManager:
                         from app.services.page_extractor import search_youtube_http
                         yt_results = await search_youtube_http(yt_query, max_results=16, sort_by=sort_mode)
                         for y in yt_results:
-                            candidate_url = y.get("video_url") or y.get("channel_url")
-                            if not candidate_url or candidate_url in seen_urls:
-                                continue
-                            ch_name = (y.get("channel_name") or y.get("title") or current_kw).strip()
-                            clean_ch = re.sub(r"[^\w\s]", "", ch_name.lower()).strip() if ch_name else ""
-                            ch_u = canonicalize_url(y.get("channel_url")) or ""
-                            clean_chu = ch_u.lower().rstrip("/") if ch_u else ""
-
-                            # Skip if this channel or podcast was already discovered
-                            if clean_chu and clean_chu in seen_channel_urls:
-                                continue
-                            if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
-                                if clean_ch in seen_channel_names or clean_ch in seen_podcast_names:
-                                    continue
-
-                            seen_urls.add(candidate_url)
-                            if clean_chu:
-                                seen_channel_urls.add(clean_chu)
-                            if clean_ch and clean_ch not in GENERIC_IGNORE_TITLES and len(clean_ch) >= 8:
-                                seen_channel_names.add(clean_ch)
-
-                            batch_candidates.append({
-                                "post_url": candidate_url,
-                                "post_caption": f"{y.get('title', '')} - {current_kw} by {ch_name}. {y.get('description', '')}",
-                                "posting_account": ch_name,
-                                "posting_account_url": y.get("channel_url"),
-                                "video_url": y.get("video_url") if (y.get("video_url") and "/watch?v=" in str(y.get("video_url"))) else None,
-                                "has_video_element": True,
-                                "published_label": "YouTube",
-                                "keywords_matched": [current_kw, "podcast"],
-                                "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
-                                "comments": [],
-                                "youtube_channel_url": y.get("channel_url"),
-                                "podcast_name": ch_name,
-                                "episode_title": y.get("title"),
-                            })
+                            cand = _yt_item_to_candidate(y, current_kw)
+                            if cand:
+                                batch_candidates.append(cand)
                     except Exception as yt_err:
                         logger.warning("Cloud YouTube HTTP search step error: %s", yt_err)
 
@@ -1151,12 +1201,21 @@ class ResearchWorkflowManager:
                     if not batch_candidates:
                         try:
                             from app.services.tavily_search import search_tavily
-                            yt_web_res = await search_tavily(f"site:youtube.com {current_kw} podcast channel", max_results=6)
+                            yt_web_res = await search_tavily(
+                                f"site:youtube.com {current_kw} podcast channel",
+                                max_results=6,
+                                recent_days=active_max_days,
+                            )
                             for r in yt_web_res:
                                 u = r.get("url", "")
-                                if not u or u in seen_urls:
+                                if not u or u in seen_urls or "/shorts/" in u:
                                     continue
                                 if not ("youtube.com" in u or "youtu.be" in u):
+                                    continue
+                                is_act, pub_dt, pub_norm, age_days = is_active_within_days(
+                                    r.get("published_date"), max_days=active_max_days
+                                )
+                                if not is_act:
                                     continue
                                 t = (r.get("title") or "").split("- YouTube")[0].split("|")[0].strip()
                                 clean_t = re.sub(r"[^\w\s]", "", t.lower()).strip()
@@ -1173,7 +1232,11 @@ class ResearchWorkflowManager:
                                     "posting_account_url": ch_u,
                                     "video_url": u if "watch?v=" in u else None,
                                     "has_video_element": True,
-                                    "published_label": "YouTube",
+                                    "published_at": pub_dt,
+                                    "published_label": pub_norm or "YouTube",
+                                    "last_upload_at": pub_dt,
+                                    "last_upload_label": pub_norm,
+                                    "age_days": age_days,
                                     "keywords_matched": [current_kw, "podcast"],
                                     "external_urls": [u],
                                     "comments": [],
@@ -1217,6 +1280,17 @@ class ResearchWorkflowManager:
                                     post_u = item.get("post_url")
                                     if not post_u or post_u in seen_urls:
                                         continue
+                                    is_act, pub_dt, pub_norm, age_days = is_active_within_days(
+                                        item.get("published_label"), max_days=active_max_days
+                                    )
+                                    if not is_act:
+                                        continue
+                                    if pub_dt:
+                                        item["published_at"] = pub_dt
+                                        item["last_upload_at"] = pub_dt
+                                    if pub_norm:
+                                        item["last_upload_label"] = pub_norm
+                                    item["age_days"] = age_days
                                     acct = (item.get("posting_account") or "").strip()
                                     clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
                                     if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
@@ -1229,7 +1303,7 @@ class ResearchWorkflowManager:
                     except Exception as li_err:
                         logger.warning("LinkedIn search step encountered error: %s", li_err)
                 else:
-                    # Cloud LinkedIn Discovery via targeted web search (Zero-RAM mode)
+                    # Cloud LinkedIn Discovery via targeted web search (past 1 month active filter)
                     try:
                         from app.services.tavily_search import search_tavily
                         from urllib.parse import quote_plus
@@ -1238,19 +1312,38 @@ class ResearchWorkflowManager:
                             task_id,
                             "linkedin_search",
                             "search",
-                            f"Searching LinkedIn for '{current_kw}' {li_term} (cycle {cycle})...",
+                            f"Searching LinkedIn (active <= {active_max_days}d) for '{current_kw}' {li_term} (cycle {cycle})...",
                             url=f"https://www.linkedin.com/search/results/content/?keywords={quote_plus(current_kw)}",
                             progress=min(95, 22 + (cycle % 12) * 5),
                         )
-                        li_results = await search_tavily(f"site:linkedin.com/posts {current_kw} {li_term}", max_results=5)
+                        li_results = await search_tavily(
+                            f"site:linkedin.com/posts {current_kw} {li_term}",
+                            max_results=6,
+                            recent_days=active_max_days,
+                        )
                         if len(li_results) < 2:
-                            li_in_results = await search_tavily(f"site:linkedin.com/in {current_kw} podcast host", max_results=4)
+                            li_in_results = await search_tavily(
+                                f"site:linkedin.com/in {current_kw} podcast host",
+                                max_results=4,
+                                recent_days=active_max_days,
+                            )
                             li_results.extend(li_in_results)
                         for r in li_results:
                             post_u = r.get("url", "")
                             if not post_u or post_u in seen_urls:
                                 continue
                             if not ("linkedin.com/posts" in post_u or "linkedin.com/feed" in post_u or "linkedin.com/in" in post_u):
+                                continue
+                            content = r.get("content") or ""
+                            pub_raw = r.get("published_date")
+                            if not pub_raw:
+                                m_sn_date = re.search(r"(\d+\s+(?:hour|day|week|month|year)s?\s+ago|[A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})", content)
+                                if m_sn_date:
+                                    pub_raw = m_sn_date.group(1)
+                            is_act, pub_dt, pub_norm, age_days = is_active_within_days(
+                                pub_raw, max_days=active_max_days
+                            )
+                            if not is_act:
                                 continue
                             raw_title = r.get("title") or ""
                             acct_m = re.search(r"^([^|\-:–—]+?)(?:\s+(?:on\s+LinkedIn|[-|–—]|\–|\—))", raw_title)
@@ -1260,7 +1353,6 @@ class ResearchWorkflowManager:
                             clean_acct = re.sub(r"[^\w\s]", "", acct.lower()).strip()
                             if clean_acct and len(clean_acct) >= 4 and clean_acct in seen_channel_names:
                                 continue
-                            content = r.get("content") or ""
                             pod_m = re.search(r"(?:podcast|show):\s*([\"'‘“]?)([A-Za-z0-9\s&'-]{3,50})\1", content, re.IGNORECASE)
                             pod_name = pod_m.group(2).strip() if pod_m else (f"{acct} Podcast" if "podcast" not in acct.lower() else acct)
                             seen_urls.add(post_u)
@@ -1273,9 +1365,14 @@ class ResearchWorkflowManager:
                                 "posting_account_url": post_u if "linkedin.com/in" in post_u else None,
                                 "video_url": post_u,
                                 "has_video_element": True,
-                                "published_label": "LinkedIn",
+                                "published_at": pub_dt,
+                                "published_label": pub_norm or "LinkedIn",
+                                "last_upload_at": pub_dt,
+                                "last_upload_label": pub_norm,
+                                "age_days": age_days,
                                 "keywords_matched": [current_kw, "podcast", "linkedin"],
                                 "external_urls": [post_u],
+                                "linkedin_urls": [post_u],
                                 "comments": [],
                                 "podcast_name": pod_name,
                                 "episode_title": raw_title[:100],
@@ -1313,6 +1410,9 @@ class ResearchWorkflowManager:
                             post_u = item.get("post_url")
                             if not post_u or post_u in seen_urls:
                                 continue
+                            it_age = item.get("age_days")
+                            if it_age is not None and it_age > active_max_days:
+                                continue
                             pod_n = (item.get("podcast_name") or "").strip()
                             clean_pod = re.sub(r"[^\w\s]", "", pod_n.lower()).strip()
                             if clean_pod and len(clean_pod) >= 4 and (clean_pod in seen_channel_names or clean_pod in seen_podcast_names):
@@ -1330,10 +1430,19 @@ class ResearchWorkflowManager:
                     try:
                         from app.services.tavily_search import search_tavily
                         cycle_term = ["channel", "host", "founder", "interviews", "episodes"][cycle % 5]
-                        t_res = await search_tavily(f"{current_kw} podcast {cycle_term}", max_results=6)
+                        t_res = await search_tavily(
+                            f"{current_kw} podcast {cycle_term}",
+                            max_results=6,
+                            recent_days=active_max_days,
+                        )
                         for r in t_res:
                             u = r.get("url", "")
-                            if not u or u in seen_urls or any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
+                            if not u or u in seen_urls or "/shorts/" in u or any(d in u.lower() for d in ("instagram.com", "facebook.com", "tiktok.com")):
+                                continue
+                            is_act, pub_dt, pub_norm, age_days = is_active_within_days(
+                                r.get("published_date"), max_days=active_max_days
+                            )
+                            if not is_act:
                                 continue
                             raw_t = (r.get("title") or "").split("|")[0].split(" - ")[0].split(" on Apple")[0].strip()[:80]
                             if not raw_t or raw_t.startswith("http://") or raw_t.startswith("https://") or "www." in raw_t:
@@ -1367,7 +1476,11 @@ class ResearchWorkflowManager:
                                     "posting_account_url": ch_url,
                                     "video_url": u if "youtube.com/watch" in u else None,
                                     "has_video_element": True,
-                                    "published_label": "Web/Tavily",
+                                    "published_at": pub_dt,
+                                    "published_label": pub_norm or "Web/Tavily",
+                                    "last_upload_at": pub_dt,
+                                    "last_upload_label": pub_norm,
+                                    "age_days": age_days,
                                     "keywords_matched": [current_kw, "podcast"],
                                     "external_urls": [u],
                                     "comments": [],
@@ -1389,20 +1502,65 @@ class ResearchWorkflowManager:
                 else:
                     consecutive_empty_cycles += 1
 
-                # 4. Process each discovered podcast/channel with resilient skip-on-error logic
+                # 4. Process each discovered podcast/channel with resilient active-filter + pre-enrichment logic
                 for candidate in batch_candidates:
                     if is_stop() or not await self._wait_if_paused(task_id, ctx):
                         break
 
-                    total_processed += 1
-                    channel_name = candidate.get("posting_account") or candidate.get("podcast_name") or f"Channel #{total_processed}"
+                    channel_name = candidate.get("posting_account") or candidate.get("podcast_name") or f"Channel #{total_processed + 1}"
                     target_url = candidate.get("post_url") or candidate.get("youtube_channel_url")
+
+                    # Enrich YouTube subscriber count, last upload, latest video URL & enforce <= 1 month filter
+                    yt_ch_url = candidate.get("youtube_channel_url")
+                    if (
+                        settings.environment != "test"
+                        and yt_ch_url
+                        and (not candidate.get("subscriber_count") or not candidate.get("last_upload_at") or not candidate.get("video_url"))
+                    ):
+                        ch_key = yt_ch_url.lower().rstrip("/")
+                        yt_metrics = yt_channel_cache.get(ch_key)
+                        if yt_metrics is None:
+                            yt_metrics = await fetch_youtube_channel_metrics(yt_ch_url, video_url=candidate.get("video_url"))
+                            yt_channel_cache[ch_key] = yt_metrics
+                        if yt_metrics.get("subscriber_count") and not candidate.get("subscriber_count"):
+                            candidate["subscriber_count"] = yt_metrics["subscriber_count"]
+                        if yt_metrics.get("last_upload_at") and not candidate.get("last_upload_at"):
+                            candidate["last_upload_at"] = yt_metrics["last_upload_at"]
+                            candidate["published_at"] = yt_metrics["last_upload_at"]
+                            candidate["last_upload_label"] = yt_metrics.get("last_upload_label")
+                            candidate["published_label"] = yt_metrics.get("last_upload_label") or candidate.get("published_label")
+                            if candidate.get("age_days") is None:
+                                candidate["age_days"] = yt_metrics.get("last_upload_age_days")
+                        if yt_metrics.get("latest_video_url") and not candidate.get("video_url"):
+                            candidate["video_url"] = yt_metrics["latest_video_url"]
+                        if yt_metrics.get("latest_episode_title") and (not candidate.get("episode_title") or candidate.get("episode_title") == f"{channel_name} Podcast Channel"):
+                            candidate["episode_title"] = yt_metrics["latest_episode_title"]
+                        if yt_metrics.get("linkedin_urls"):
+                            candidate["linkedin_urls"] = list(dict.fromkeys([*(candidate.get("linkedin_urls") or []), *yt_metrics["linkedin_urls"]]))
+                            candidate["external_urls"] = list(dict.fromkeys([*(candidate.get("external_urls") or []), *yt_metrics["linkedin_urls"]]))
+                        if yt_metrics.get("emails"):
+                            candidate["rss_emails"] = list(dict.fromkeys([*(candidate.get("rss_emails") or []), *yt_metrics["emails"]]))
+                        if yt_metrics.get("host_candidate") and not candidate.get("rss_host_name"):
+                            candidate["rss_host_name"] = yt_metrics["host_candidate"]
+
+                    eff_age = candidate.get("age_days")
+                    if eff_age is not None and eff_age > active_max_days:
+                        await self._log(
+                            task_id,
+                            "active_filter",
+                            "skip",
+                            f"Skipped inactive podcast '{channel_name}' (last upload: {candidate.get('last_upload_label') or f'{eff_age}d ago'} > {active_max_days} days).",
+                            url=target_url,
+                        )
+                        continue
+
+                    total_processed += 1
 
                     await self._log(
                         task_id,
                         "channel_research",
                         "start",
-                        f"Researching channel/lead #{total_processed}: '{channel_name}'...",
+                        f"Researching active channel/lead #{total_processed}: '{channel_name}'...",
                         url=target_url,
                         progress=min(95, 25 + (total_processed % 35) * 2),
                     )

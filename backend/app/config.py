@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     research_cycle_delay_seconds: float = Field(default=2.0, alias="RESEARCH_CYCLE_DELAY_SECONDS")
     research_max_empty_cycles: int = Field(default=15, alias="RESEARCH_MAX_EMPTY_CYCLES")
     research_backoff_max_seconds: float = Field(default=15.0, alias="RESEARCH_BACKOFF_MAX_SECONDS")
+    research_active_max_days: int = Field(default=31, alias="RESEARCH_ACTIVE_MAX_DAYS")
     company_access_key: str = Field(
         default="YoursBuddy2026", alias="COMPANY_ACCESS_KEY"
     )

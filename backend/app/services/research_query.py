@@ -168,6 +168,47 @@ def _build_lead_dict(
         else:
             effective_stage = "Discovered"
 
+    raw_meta = (post.raw_metadata if post and isinstance(post.raw_metadata, dict) else {})
+    subscribers = raw_meta.get("subscriber_count") or None
+
+    raw_last_label = raw_meta.get("last_upload_label") or (
+        post.published_label
+        if (post and post.published_label and post.published_label.lower() not in ("youtube", "linkedin", "apple podcasts", "web/tavily"))
+        else None
+    )
+    last_upload_dt = post.published_at if (post and post.published_at) else _parse_date(raw_meta.get("last_upload_iso"))
+    if last_upload_dt and raw_last_label and raw_last_label != last_upload_dt.strftime("%Y-%m-%d"):
+        last_upload_str = f"{last_upload_dt.strftime('%Y-%m-%d')} ({raw_last_label})"
+    elif last_upload_dt:
+        last_upload_str = last_upload_dt.strftime("%Y-%m-%d")
+    elif raw_last_label:
+        last_upload_str = str(raw_last_label)
+    else:
+        last_upload_str = None
+
+    video_link = (
+        (post.video_url if post and post.video_url else None)
+        or raw_meta.get("latest_video_url")
+        or (
+            clean_original_podcast_url
+            if (clean_original_podcast_url and ("watch?v=" in clean_original_podcast_url or "youtu.be/" in clean_original_podcast_url or "linkedin.com" in clean_original_podcast_url))
+            else None
+        )
+    )
+
+    li_links_list: list[str] = []
+    for cand_li in [
+        clean_linkedin_url,
+        host.linkedin_url if (host and valid_host_name) else None,
+        company.linkedin_url if company else None,
+        *(raw_meta.get("linkedin_urls") or []),
+    ]:
+        if cand_li and isinstance(cand_li, str) and "linkedin.com" in cand_li.lower():
+            norm_li = cand_li.strip()
+            if norm_li not in li_links_list:
+                li_links_list.append(norm_li)
+    linkedin_links_str = " | ".join(li_links_list) if li_links_list else None
+
     return {
         "lead_id": lead_id,
         "search_keyword": kw_val,
@@ -182,10 +223,14 @@ def _build_lead_dict(
         "episode_title": podcast.episode_title if podcast else None,
         "linkedin_post_url": clean_linkedin_url,
         "video_posting_date": (
-            post.published_at.strftime("%Y-%m-%d")
-            if post and post.published_at
+            last_upload_dt.strftime("%Y-%m-%d")
+            if last_upload_dt
             else (post.published_label if post else None)
         ),
+        "last_upload": last_upload_str,
+        "subscribers": subscribers,
+        "video_link": video_link,
+        "linkedin_links": linkedin_links_str,
         "youtube_channel_name": podcast.youtube_channel_name if podcast else None,
         "youtube_channel_url": podcast.youtube_channel_url if podcast else None,
         "original_podcast_url": clean_original_podcast_url,

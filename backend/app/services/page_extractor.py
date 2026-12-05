@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import html as html_lib
 import json
 import logging
@@ -147,11 +149,152 @@ def classify_external_links(urls: list[str]) -> dict[str, list[str]]:
     }
 
 
+GENERIC_SOURCE_LABELS = {
+    "youtube",
+    "linkedin",
+    "apple podcasts",
+    "web/tavily",
+    "recent",
+    "unknown",
+    "just now",
+}
+
+
+def parse_subscriber_count(text: str | None) -> str | None:
+    """Normalize subscriber text (e.g. '48.2K subscribers') into a clean count string ('48.2K')."""
+    if not text or not isinstance(text, str):
+        return None
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    m = re.search(r"(\d[\d,\.]*\s*[KMBkmb]?)\s*(?:subscribers?|subs?)\b", cleaned, re.IGNORECASE)
+    if m:
+        val = re.sub(r"\s+", "", m.group(1)).upper()
+        return val
+    # Direct numeric fallback if already cleaned (e.g. "48.2K" or "12,400")
+    m2 = re.fullmatch(r"\d[\d,\.]*\s*[KMBkmb]?", cleaned)
+    if m2:
+        return re.sub(r"\s+", "", cleaned).upper()
+    return None
+
+
+def parse_upload_date(raw_value: Any) -> tuple[datetime | None, str | None, int | None]:
+    """Parse relative ('4 days ago', '2w', '1 month ago'), RFC 2822, or ISO upload timestamps.
+
+    Returns (utc_datetime, display_label, age_days). Generic platform names return (None, None, None).
+    """
+    if raw_value is None:
+        return None, None, None
+
+    now = datetime.now(timezone.utc)
+    if isinstance(raw_value, datetime):
+        dt = raw_value if raw_value.tzinfo else raw_value.replace(tzinfo=timezone.utc)
+        age = max(0, (now - dt).days)
+        return dt, dt.strftime("%Y-%m-%d"), age
+
+    text = re.sub(r"\s+", " ", str(raw_value)).strip()
+    if not text:
+        return None, None, None
+    lower = text.lower()
+    if lower in GENERIC_SOURCE_LABELS and lower != "just now":
+        return None, None, None
+
+    if lower in ("just now", "today"):
+        return now, now.strftime("%Y-%m-%d"), 0
+    if "yesterday" in lower:
+        dt = now - timedelta(days=1)
+        return dt, text, 1
+
+    # Strip prefixes like 'Streamed 4 days ago', 'Premiered Jan 5, 2026', 'Updated 2 weeks ago'
+    stripped = re.sub(
+        r"^(?:streamed|premiered|uploaded|published|updated|posted|aired)\s+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    # LinkedIn feed sub-description like '2w •' or '3d • Edited •'
+    li_part = stripped.split("•")[0].strip()
+
+    # Relative full words: '3 hours ago', '2 weeks ago', '1 month ago', '2 years ago'
+    m_rel = re.search(
+        r"\b(\d+)\s*(second|sec|s|minute|min|m|hour|hr|h|day|d|week|wk|w|month|mo|year|yr|y)s?(?:\s+ago)?\b",
+        li_part,
+        re.IGNORECASE,
+    )
+    if m_rel and (
+        "ago" in li_part.lower()
+        or re.fullmatch(r"\d+\s*(?:s|m|h|d|w|wk|mo|y|yr)s?", li_part.strip(), re.IGNORECASE)
+    ):
+        qty = int(m_rel.group(1))
+        unit = m_rel.group(2).lower()
+        if unit in ("second", "sec", "s", "minute", "min", "m", "hour", "hr", "h"):
+            delta = timedelta(hours=qty if unit.startswith("h") else 0, minutes=qty if unit in ("minute", "min", "m") else 0)
+            dt = now - delta
+            return dt, stripped, 0
+        if unit in ("day", "d"):
+            dt = now - timedelta(days=qty)
+            return dt, stripped, qty
+        if unit in ("week", "wk", "w"):
+            days = qty * 7
+            return now - timedelta(days=days), stripped, days
+        if unit in ("month", "mo"):
+            days = qty * 30
+            return now - timedelta(days=days), stripped, days
+        if unit in ("year", "yr", "y"):
+            days = qty * 365
+            return now - timedelta(days=days), stripped, days
+
+    # ISO date / timestamp
+    iso_match = re.search(r"(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?)", stripped)
+    if iso_match:
+        try:
+            iso_str = iso_match.group(1).replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age = max(0, (now - dt).days)
+            return dt, dt.strftime("%Y-%m-%d"), age
+        except ValueError:
+            pass
+
+    # RFC 2822 (RSS <pubDate>: 'Wed, 02 Dec 2026 10:00:00 +0000')
+    try:
+        dt = parsedate_to_datetime(stripped)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age = max(0, (now - dt).days)
+            return dt, dt.strftime("%Y-%m-%d"), age
+    except Exception:
+        pass
+
+    # Human date formats like 'Nov 18, 2026' or '18 Nov 2026'
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y"):
+        try:
+            dt = datetime.strptime(stripped, fmt).replace(tzinfo=timezone.utc)
+            age = max(0, (now - dt).days)
+            return dt, dt.strftime("%Y-%m-%d"), age
+        except ValueError:
+            continue
+
+    return None, None, None
+
+
+def is_active_within_days(raw_value: Any, max_days: int = 31) -> tuple[bool, datetime | None, str | None, int | None]:
+    """Check whether an upload date is within `max_days`. Returns (is_active, dt, label, age_days).
+
+    When date cannot be determined, is_active defaults to True so callers decide fallback behavior.
+    """
+    dt, label, age_days = parse_upload_date(raw_value)
+    if age_days is None:
+        return True, dt, label, None
+    return (age_days <= max_days), dt, label, age_days
+
+
 def build_linkedin_video_search_url(keyword: str = "Real Estate Podcast") -> str:
     encoded = quote_plus(keyword.strip() or "Real Estate Podcast")
     return (
         f"https://www.linkedin.com/search/results/content/"
-        f"?keywords={encoded}&origin=FACETED_SEARCH&sortBy=%22date_posted%22&contentType=%22videos%22"
+        f"?keywords={encoded}&origin=FACETED_SEARCH&sortBy=%22date_posted%22"
+        f"&contentType=%22videos%22&datePosted=%22past-month%22"
     )
 
 
@@ -265,6 +408,15 @@ def parse_linkedin_posts_from_html(html: str, keyword: str = "Real Estate Podcas
     return posts
 
 
+def _yt_text(node: Any) -> str:
+    if isinstance(node, dict):
+        if "simpleText" in node:
+            return str(node.get("simpleText") or "").strip()
+        if "runs" in node and isinstance(node["runs"], list):
+            return "".join(str(x.get("text", "")) for x in node["runs"]).strip()
+    return ""
+
+
 def _extract_yt_results_from_data(data: Any, seen: set[str] | None = None) -> list[dict[str, Any]]:
     """Walk YouTube ytInitialData or InnerTube JSON payload for videoRenderer and channelRenderer items."""
     if not data:
@@ -274,24 +426,33 @@ def _extract_yt_results_from_data(data: Any, seen: set[str] | None = None) -> li
 
     def walk(obj: Any) -> None:
         if isinstance(obj, dict):
-            if "videoRenderer" in obj:
-                vr = obj["videoRenderer"]
+            if "videoRenderer" in obj or "gridVideoRenderer" in obj:
+                vr = obj.get("videoRenderer") or obj.get("gridVideoRenderer") or {}
                 vid = vr.get("videoId")
-                title = ""
-                if "title" in vr and "runs" in vr["title"]:
-                    title = "".join(x.get("text", "") for x in vr["title"]["runs"])
+                nav_url = vr.get("navigationEndpoint", {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
+                if nav_url and "/shorts/" in nav_url:
+                    return
+                title = _yt_text(vr.get("title"))
                 ch_name = ""
                 ch_url = ""
-                if "ownerText" in vr and "runs" in vr["ownerText"]:
-                    ch_name = vr["ownerText"]["runs"][0].get("text", "")
-                    nav = vr["ownerText"]["runs"][0].get("navigationEndpoint", {})
-                    base_url = nav.get("browseEndpoint", {}).get("canonicalBaseUrl", "")
+                channel_id = None
+                owner_runs = (vr.get("ownerText") or vr.get("longBylineText") or vr.get("shortBylineText") or {}).get("runs", [])
+                if owner_runs:
+                    ch_name = str(owner_runs[0].get("text", "")).strip()
+                    nav = owner_runs[0].get("navigationEndpoint", {})
+                    browse = nav.get("browseEndpoint", {})
+                    base_url = browse.get("canonicalBaseUrl", "")
+                    channel_id = browse.get("browseId")
                     if base_url:
                         ch_url = f"https://www.youtube.com{base_url}"
                 desc = ""
                 if "detailedMetadataSnippets" in vr:
                     for snip in vr["detailedMetadataSnippets"]:
-                        desc += "".join(x.get("text", "") for x in snip.get("snippetText", {}).get("runs", []))
+                        desc += _yt_text(snip.get("snippetText"))
+                pub_time = _yt_text(vr.get("publishedTimeText")) or None
+                dur_label = _yt_text(vr.get("lengthText")) or None
+                view_label = _yt_text(vr.get("viewCountText")) or None
+                pub_dt, pub_norm, age_days = parse_upload_date(pub_time)
                 v_url = canonicalize_url(f"https://www.youtube.com/watch?v={vid}") if vid else None
                 if v_url and v_url not in seen_set:
                     seen_set.add(v_url)
@@ -300,25 +461,43 @@ def _extract_yt_results_from_data(data: Any, seen: set[str] | None = None) -> li
                         "video_url": v_url,
                         "channel_name": ch_name or title,
                         "channel_url": canonicalize_url(ch_url) if ch_url else v_url,
+                        "channel_id": channel_id,
                         "description": desc,
+                        "published_time": pub_time or pub_norm,
+                        "published_at": pub_dt,
+                        "age_days": age_days,
+                        "duration_label": dur_label,
+                        "view_count": view_label,
                         "is_channel": False,
                     })
             elif "channelRenderer" in obj:
                 cr = obj["channelRenderer"]
-                title = cr.get("title", {}).get("simpleText", "")
+                title = _yt_text(cr.get("title"))
                 nav = cr.get("navigationEndpoint", {})
-                base_url = nav.get("browseEndpoint", {}).get("canonicalBaseUrl", "")
+                browse = nav.get("browseEndpoint", {})
+                base_url = browse.get("canonicalBaseUrl", "")
+                channel_id = cr.get("channelId") or browse.get("browseId")
                 ch_url = canonicalize_url(f"https://www.youtube.com{base_url}") if base_url else ""
+                sub_candidates = [
+                    _yt_text(cr.get("subscriberCountText")),
+                    _yt_text(cr.get("videoCountText")),
+                ]
+                sub_count = None
+                for sc in sub_candidates:
+                    sub_count = parse_subscriber_count(sc)
+                    if sub_count:
+                        break
                 if ch_url and ch_url not in seen_set:
                     seen_set.add(ch_url)
-                    desc_runs = cr.get("descriptionSnippet", {}).get("runs", [])
-                    desc_txt = "".join(r.get("text", "") for r in desc_runs) if desc_runs else ""
+                    desc_txt = _yt_text(cr.get("descriptionSnippet"))
                     results.append({
                         "title": f"{title} Podcast Channel",
-                        "video_url": ch_url,
+                        "video_url": None,
                         "channel_name": title,
                         "channel_url": ch_url,
+                        "channel_id": channel_id,
                         "description": desc_txt,
+                        "subscriber_count": sub_count,
                         "is_channel": True,
                     })
             else:
@@ -532,24 +711,38 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
 
 
 async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) -> dict[str, Any]:
-    """Fetch public podcast RSS XML feed to extract verified host/owner name, email, website, and social links."""
-    meta: dict[str, Any] = {"emails": [], "owner_name": None, "website": None, "description": "", "social_urls": []}
+    """Fetch public podcast RSS XML feed to extract host, email, website, social links, and latest episode date."""
+    meta: dict[str, Any] = {
+        "emails": [],
+        "owner_name": None,
+        "website": None,
+        "description": "",
+        "social_urls": [],
+        "last_upload_at": None,
+        "last_upload_label": None,
+        "last_upload_age_days": None,
+        "latest_episode_title": None,
+    }
     if not feed_url or not feed_url.startswith("http"):
         return meta
     try:
         chunks: list[str] = []
         total_len = 0
-        async with client.stream("GET", feed_url, timeout=3.5) as resp:
+        async with client.stream("GET", feed_url, timeout=4.0) as resp:
             if resp.status_code != 200:
                 return meta
             async for chunk in resp.aiter_text():
                 chunks.append(chunk)
                 total_len += len(chunk)
-                if total_len >= 36000 or "<item" in chunk:
+                if total_len >= 55000 or "</item>" in chunk:
                     break
-        xml_chunk = "".join(chunks)[:40000]
+        xml_chunk = "".join(chunks)[:60000]
         item_idx = xml_chunk.find("<item")
         channel_xml = xml_chunk[:item_idx] if item_idx != -1 else xml_chunk
+        first_item_xml = ""
+        if item_idx != -1:
+            end_item_idx = xml_chunk.find("</item>", item_idx)
+            first_item_xml = xml_chunk[item_idx : end_item_idx + 7] if end_item_idx != -1 else xml_chunk[item_idx : item_idx + 8000]
 
         m_email = re.search(r"<itunes:email>\s*<!\[CDATA\[(.*?)\]\]>\s*</itunes:email>|<itunes:email>(.*?)</itunes:email>", channel_xml, re.IGNORECASE | re.DOTALL)
         if m_email:
@@ -572,13 +765,26 @@ async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) 
         desc_raw = html_lib.unescape(BeautifulSoup(m_desc.group(1), "lxml").get_text(" ", strip=True)) if m_desc else ""
         meta["description"] = desc_raw[:800]
 
-        for em in extract_emails_from_text(channel_xml):
+        if first_item_xml:
+            m_pub = re.search(r"<pubDate>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</pubDate>", first_item_xml, re.IGNORECASE | re.DOTALL)
+            if m_pub:
+                pub_raw = html_lib.unescape(m_pub.group(1).strip())
+                pub_dt, pub_lbl, pub_age = parse_upload_date(pub_raw)
+                meta["last_upload_at"] = pub_dt
+                meta["last_upload_label"] = pub_lbl or pub_raw[:40]
+                meta["last_upload_age_days"] = pub_age
+            m_ep_t = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", first_item_xml, re.IGNORECASE | re.DOTALL)
+            if m_ep_t:
+                meta["latest_episode_title"] = html_lib.unescape(re.sub(r"\s+", " ", m_ep_t.group(1)).strip())[:160]
+
+        scan_xml = channel_xml + "\n" + first_item_xml
+        for em in extract_emails_from_text(scan_xml):
             if em not in meta["emails"]:
                 meta["emails"].append(em)
 
-        for u in extract_urls_from_text(channel_xml):
+        for u in extract_urls_from_text(scan_xml):
             lower_u = u.lower()
-            if any(d in lower_u for d in ("youtube.com/@", "youtube.com/channel/", "youtube.com/c/", "linkedin.com/in/", "linkedin.com/company/")):
+            if any(d in lower_u for d in ("youtube.com/@", "youtube.com/channel/", "youtube.com/c/", "youtube.com/watch", "linkedin.com/in/", "linkedin.com/company/")):
                 if u not in meta["social_urls"]:
                     meta["social_urls"].append(u)
     except Exception as exc:
@@ -642,9 +848,16 @@ async def search_itunes_podcasts(
                     desc = rss_meta.get("description") or ""
                     social_urls = rss_meta.get("social_urls") or []
 
-                    yt_ch = next((u for u in social_urls if "youtube.com" in u.lower()), None)
+                    last_up_dt = rss_meta.get("last_upload_at")
+                    last_up_lbl = rss_meta.get("last_upload_label")
+                    last_up_age = rss_meta.get("last_upload_age_days")
+                    if last_up_age is None and r.get("releaseDate"):
+                        last_up_dt, last_up_lbl, last_up_age = parse_upload_date(r.get("releaseDate"))
+
+                    yt_ch = next((u for u in social_urls if "youtube.com" in u.lower() and "/watch" not in u.lower()), None)
+                    yt_vid = next((u for u in social_urls if "youtube.com/watch" in u.lower() or "youtu.be/" in u.lower()), None)
                     li_url = next((u for u in social_urls if "linkedin.com/in/" in u.lower()), None)
-                    ext_urls = [u for u in [website, apple_url, yt_ch, li_url, *social_urls] if u]
+                    ext_urls = [u for u in [website, apple_url, yt_ch, yt_vid, li_url, *social_urls] if u]
 
                     host_candidate = artist or owner_name
                     caption_parts = [f"{pod_name} Podcast"]
@@ -655,24 +868,30 @@ async def search_itunes_podcasts(
                     if emails:
                         caption_parts.append(f"Contact: {', '.join(emails[:2])}")
 
+                    ep_title = rss_meta.get("latest_episode_title") or f"{pod_name} — Official Show"
                     items.append({
                         "post_url": apple_url or website or feed_url,
                         "post_caption": " ".join(caption_parts),
                         "posting_account": host_candidate or pod_name,
                         "posting_account_url": li_url or website or apple_url,
-                        "video_url": yt_ch,
+                        "video_url": yt_vid,
                         "has_video_element": True,
-                        "published_label": "Apple Podcasts",
+                        "published_at": last_up_dt,
+                        "published_label": last_up_lbl or "Apple Podcasts",
+                        "last_upload_at": last_up_dt,
+                        "last_upload_label": last_up_lbl,
+                        "age_days": last_up_age,
                         "keywords_matched": [cleaned_q, "podcast"],
                         "external_urls": list(dict.fromkeys(ext_urls)),
                         "comments": [],
                         "youtube_channel_url": yt_ch,
                         "podcast_name": pod_name,
-                        "episode_title": f"{pod_name} — Official Show",
+                        "episode_title": ep_title,
                         "rss_host_name": host_candidate,
                         "rss_emails": emails,
                         "official_website": website,
                         "host_linkedin_url": li_url,
+                        "linkedin_urls": [u for u in social_urls if "linkedin.com/" in u.lower()],
                         "is_podcast_source": True,
                     })
     except Exception as exc:
@@ -755,14 +974,171 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
     if m_host:
         host_candidate = m_host.group(1).strip()
 
+    # Extract subscriber count & channelId from ytInitialData script/text
+    subscriber_count = None
+    sub_patterns = [
+        r'"subscriberCountText":\s*\{[^}]*?"simpleText":\s*"([^"]+)"',
+        r'"label":\s*"(\d[\d,\.]*\s*[KMBkmb]?\s*subscribers?)"',
+        r'"content":\s*"(\d[\d,\.]*\s*[KMBkmb]?\s*subscribers?)"',
+        r'(\d[\d,\.]*\s*[KMBkmb]?\s*subscribers?)',
+    ]
+    for pat in sub_patterns:
+        m_sub = re.search(pat, combined_text, re.IGNORECASE)
+        if m_sub:
+            parsed_sub = parse_subscriber_count(m_sub.group(1))
+            if parsed_sub:
+                subscriber_count = parsed_sub
+                break
+
+    channel_id = None
+    m_cid = re.search(r'"(?:externalId|channelId|browseId)":\s*"(UC[A-Za-z0-9_-]{20,})"', combined_text)
+    if m_cid:
+        channel_id = m_cid.group(1)
+
+    # Extract LinkedIn URLs from websites or combined script/anchor text
+    linkedin_urls: list[str] = []
+    for candidate_u in [*websites, *extract_urls_from_text(combined_text)]:
+        cu = canonicalize_url(candidate_u)
+        if cu and ("linkedin.com/in/" in cu.lower() or "linkedin.com/company/" in cu.lower() or "linkedin.com/showcase/" in cu.lower()):
+            if cu not in linkedin_urls:
+                linkedin_urls.append(cu)
+
+    # Also extract any latest videos present in channel ytInitialData
+    latest_video_url = None
+    latest_episode_title = None
+    last_upload_at = None
+    last_upload_label = None
+    last_upload_age_days = None
+    for s_txt in script_texts:
+        pos = s_txt.find("ytInitialData")
+        if pos != -1:
+            eq_idx = s_txt.find("=", pos)
+            if eq_idx != -1:
+                try:
+                    raw_json_str = s_txt[eq_idx + 1 :].strip().rstrip(";")
+                    yt_data, _ = json.JSONDecoder().raw_decode(raw_json_str)
+                    yt_vids = _extract_yt_results_from_data(yt_data)
+                    for v in yt_vids:
+                        if not v.get("is_channel") and v.get("video_url"):
+                            latest_video_url = v.get("video_url")
+                            latest_episode_title = v.get("title")
+                            last_upload_at = v.get("published_at")
+                            last_upload_label = v.get("published_time")
+                            last_upload_age_days = v.get("age_days")
+                            break
+                except Exception:
+                    pass
+        if latest_video_url:
+            break
+
     return {
         "channel_name": channel_name,
         "channel_url": canonicalize_url(channel_url) or channel_url,
+        "channel_id": channel_id,
+        "subscriber_count": subscriber_count,
+        "latest_video_url": latest_video_url,
+        "latest_episode_title": latest_episode_title,
+        "last_upload_at": last_upload_at,
+        "last_upload_label": last_upload_label,
+        "last_upload_age_days": last_upload_age_days,
         "emails": emails,
-        "websites": websites[:10],
+        "websites": [w for w in websites if "linkedin.com" not in w.lower()][:10],
+        "linkedin_urls": linkedin_urls[:6],
         "description": text[:3000],
         "host_candidate": host_candidate,
     }
+
+
+async def fetch_youtube_channel_metrics(
+    channel_url: str | None,
+    video_url: str | None = None,
+) -> dict[str, Any]:
+    """Fetch subscriber count, latest video URL, last upload date, emails, and LinkedIn links for a YouTube channel."""
+    out: dict[str, Any] = {
+        "subscriber_count": None,
+        "last_upload_at": None,
+        "last_upload_label": None,
+        "last_upload_age_days": None,
+        "latest_video_url": video_url,
+        "latest_episode_title": None,
+        "emails": [],
+        "websites": [],
+        "linkedin_urls": [],
+        "host_candidate": None,
+        "channel_id": None,
+    }
+    base_url = canonicalize_url(channel_url) if channel_url else None
+    if not base_url or ("youtube.com" not in base_url.lower() and "youtu.be" not in base_url.lower()):
+        return out
+    if "/watch" in base_url.lower():
+        return out
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
+    }
+    clean_base = base_url.split("?")[0].rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers=headers) as client:
+            for suffix in ("/videos", "/about"):
+                try:
+                    resp = await client.get(clean_base + suffix)
+                    if resp.status_code != 200 or ("ytInitialData" not in resp.text and "subscriberCount" not in resp.text):
+                        continue
+                    parsed = parse_youtube_about_from_html(resp.text, clean_base)
+                    if parsed.get("subscriber_count") and not out["subscriber_count"]:
+                        out["subscriber_count"] = parsed["subscriber_count"]
+                    if parsed.get("channel_id") and not out["channel_id"]:
+                        out["channel_id"] = parsed["channel_id"]
+                    if parsed.get("latest_video_url") and not out["latest_video_url"]:
+                        out["latest_video_url"] = parsed["latest_video_url"]
+                    if parsed.get("latest_episode_title") and not out["latest_episode_title"]:
+                        out["latest_episode_title"] = parsed["latest_episode_title"]
+                    if parsed.get("last_upload_at") and not out["last_upload_at"]:
+                        out["last_upload_at"] = parsed["last_upload_at"]
+                        out["last_upload_label"] = parsed.get("last_upload_label")
+                        out["last_upload_age_days"] = parsed.get("last_upload_age_days")
+                    for em in parsed.get("emails", []):
+                        if em not in out["emails"]:
+                            out["emails"].append(em)
+                    for w in parsed.get("websites", []):
+                        if w not in out["websites"]:
+                            out["websites"].append(w)
+                    for lu in parsed.get("linkedin_urls", []):
+                        if lu not in out["linkedin_urls"]:
+                            out["linkedin_urls"].append(lu)
+                    if parsed.get("host_candidate") and not out["host_candidate"]:
+                        out["host_candidate"] = parsed["host_candidate"]
+                    # If /videos already gave us subscribers and last upload, skip /about unless we have no emails/links
+                    if suffix == "/videos" and out["subscriber_count"] and out["last_upload_at"] and (out["emails"] or out["linkedin_urls"]):
+                        break
+                except Exception:
+                    continue
+
+            # If last_upload_at still missing and we have channel_id, query lightweight YouTube RSS Atom feed
+            if not out["last_upload_at"] and out["channel_id"]:
+                try:
+                    feed_resp = await client.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={out['channel_id']}")
+                    if feed_resp.status_code == 200 and "<entry>" in feed_resp.text:
+                        first_entry = feed_resp.text.split("<entry>", 1)[1].split("</entry>", 1)[0]
+                        m_pub = re.search(r"<published>(.*?)</published>", first_entry)
+                        if m_pub:
+                            pub_dt, pub_lbl, pub_age = parse_upload_date(m_pub.group(1).strip())
+                            out["last_upload_at"] = pub_dt
+                            out["last_upload_label"] = pub_lbl
+                            out["last_upload_age_days"] = pub_age
+                        m_vid_link = re.search(r'<link[^>]+href="(https://www\.youtube\.com/watch\?v=[^"]+)"', first_entry)
+                        if m_vid_link and not out["latest_video_url"]:
+                            out["latest_video_url"] = canonicalize_url(m_vid_link.group(1))
+                        m_title = re.search(r"<title>(.*?)</title>", first_entry)
+                        if m_title and not out["latest_episode_title"]:
+                            out["latest_episode_title"] = html_lib.unescape(m_title.group(1).strip())
+                except Exception:
+                    pass
+    except Exception as exc:
+        logger.debug("fetch_youtube_channel_metrics notice for '%s': %s", channel_url, exc)
+    return out
 
 
 UNSAFE_WEBSITE_DOMAINS = (

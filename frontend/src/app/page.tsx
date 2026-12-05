@@ -40,7 +40,13 @@ interface LeadItem {
   video_quality_score?: number | null;
   youtube_channel_url?: string | null;
   linkedin_post_url?: string | null;
+  host_linkedin_url?: string | null;
+  company_linkedin_url?: string | null;
   original_podcast_url?: string | null;
+  video_link?: string | null;
+  linkedin_links?: string | null;
+  last_upload?: string | null;
+  subscribers?: string | null;
   research_date?: string | null;
   discovered_at?: string | null;
   discovered_time?: string | null;
@@ -894,11 +900,25 @@ export default function AgentWorkspacePage() {
                   );
                   return (
                   <tr key={r.lead_id} className="hover:bg-slate-800/40 transition-colors">
-                    <td className="px-4 py-3 font-medium text-white max-w-[200px] truncate">
-                      {r.podcast_name}
+                    <td className="px-4 py-3 font-medium text-white max-w-[240px]">
+                      <div className="truncate">{r.podcast_name}</div>
                       {r.episode_title && (
                         <div className="text-[11px] text-slate-400 truncate font-normal">
                           {r.episode_title}
+                        </div>
+                      )}
+                      {(r.subscribers || r.last_upload) && (
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1 font-normal">
+                          {r.subscribers && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">
+                              {r.subscribers} subs
+                            </span>
+                          )}
+                          {r.last_upload && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/50">
+                              Upload: {r.last_upload}
+                            </span>
+                          )}
                         </div>
                       )}
                     </td>
@@ -943,15 +963,26 @@ export default function AgentWorkspacePage() {
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1.5 justify-end">
-                        {r.linkedin_post_url && (
+                        {(r.linkedin_post_url || r.host_linkedin_url || r.company_linkedin_url) && (
                           <a
-                            href={r.linkedin_post_url}
+                            href={r.linkedin_post_url || r.host_linkedin_url || r.company_linkedin_url || "#"}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-sky-400 transition-colors"
-                            title="Open LinkedIn Post"
+                            className="px-1.5 py-0.5 rounded bg-sky-950/70 hover:bg-sky-900 text-sky-300 border border-sky-800/50 text-[10px] font-medium transition-colors"
+                            title="Open LinkedIn Link"
                           >
-                            <ExternalLink className="w-3.5 h-3.5" />
+                            in
+                          </a>
+                        )}
+                        {r.video_link && (
+                          <a
+                            href={r.video_link}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="p-1 rounded hover:bg-slate-700 text-slate-300 hover:text-emerald-400 transition-colors"
+                            title="Open Episode Video Link"
+                          >
+                            <Play className="w-3.5 h-3.5" />
                           </a>
                         )}
                         {r.youtube_channel_url && (
@@ -965,7 +996,7 @@ export default function AgentWorkspacePage() {
                             <ExternalLink className="w-3.5 h-3.5" />
                           </a>
                         )}
-                        {r.original_podcast_url && (
+                        {r.original_podcast_url && r.original_podcast_url !== r.video_link && (
                           <a
                             href={r.original_podcast_url}
                             target="_blank"

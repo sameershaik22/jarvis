@@ -243,3 +243,157 @@ async def test_continuous_streaming_concurrent_tasks_manual_stop_and_exports(asy
             workflow_manager.events.unsubscribe(q)
             await workflow_manager.stop_task(re_task_id)
             await workflow_manager.stop_task(ai_task_id)
+
+
+@pytest.mark.asyncio
+async def test_active_upload_filter_and_subscriber_extraction():
+    """Verify <=1 month upload date parsing, subscriber parsing, and YouTube JSON extraction."""
+    from datetime import datetime, timedelta, timezone
+    from app.services.page_extractor import (
+        _extract_yt_results_from_data,
+        is_active_within_days,
+        parse_subscriber_count,
+    )
+
+    assert parse_subscriber_count("48.2K subscribers") == "48.2K"
+    assert parse_subscriber_count("1.25M subscribers") == "1.25M"
+
+    # Active within 31 days
+    for label in ("4 days ago", "3 weeks ago", "1 month ago", "2w •", "1mo", "Streamed 10 days ago"):
+        ok, dt, _, age = is_active_within_days(label, max_days=31)
+        assert ok is True, f"Expected active for {label}"
+        assert dt is not None and age is not None and age <= 31
+
+    recent_iso = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
+    ok_iso, _, _, age_iso = is_active_within_days(recent_iso, max_days=31)
+    assert ok_iso is True and age_iso <= 6
+
+    # Inactive (> 31 days)
+    for stale in ("2 months ago", "6 weeks ago", "45 days ago", "1 year ago", "4mo •", "2022-01-10"):
+        ok, _, _, age = is_active_within_days(stale, max_days=31)
+        assert ok is False, f"Expected inactive for {stale}"
+        assert age is not None and age > 31
+
+    sample_yt_json = {
+        "contents": [
+            {
+                "videoRenderer": {
+                    "videoId": "abc123active",
+                    "title": {"runs": [{"text": "Multifamily Podcast Ep 99"}]},
+                    "ownerText": {
+                        "runs": [
+                            {
+                                "text": "Capital Growth Podcast",
+                                "navigationEndpoint": {
+                                    "browseEndpoint": {"canonicalBaseUrl": "/@CapitalGrowthPodcast"}
+                                },
+                            }
+                        ]
+                    },
+                    "publishedTimeText": {"simpleText": "5 days ago"},
+                    "lengthText": {"simpleText": "42:10"},
+                }
+            },
+            {
+                "channelRenderer": {
+                    "title": {"simpleText": "Asset Builders Show"},
+                    "navigationEndpoint": {"browseEndpoint": {"canonicalBaseUrl": "/@AssetBuildersShow"}},
+                    "subscriberCountText": {"simpleText": "115K subscribers"},
+                }
+            },
+        ]
+    }
+    parsed = _extract_yt_results_from_data(sample_yt_json)
+    assert len(parsed) == 2
+    assert parsed[0]["published_time"] == "5 days ago"
+    assert parsed[0]["age_days"] == 5
+    assert parsed[0]["video_url"] == "https://www.youtube.com/watch?v=abc123active"
+    assert parsed[1]["subscriber_count"] == "115K"
+
+
+@pytest.mark.asyncio
+async def test_active_filter_skips_old_shows_and_exports_metrics(async_client):
+    """Verify inactive (>31d) shows are skipped and Last Upload / Subscribers / Video Link / LinkedIn Links export cleanly."""
+    from app.services.export_service import EXCEL_COLUMNS
+
+    async def fake_youtube_search(query: str, max_results: int = 16, sort_by: str = "relevance"):
+        return [
+            {
+                "title": "Dormant Show Old Episode",
+                "video_url": "https://www.youtube.com/watch?v=staleold999",
+                "channel_name": "Dormant Podcast Network",
+                "channel_url": "https://www.youtube.com/@DormantPodcastNetwork",
+                "description": "Old episode uploaded long ago.",
+                "published_time": "5 months ago",
+                "age_days": 150,
+                "subscriber_count": "12K",
+                "is_channel": False,
+            },
+            {
+                "title": "Active SaaS Founders Podcast Ep 40",
+                "video_url": "https://www.youtube.com/watch?v=activeep040",
+                "channel_name": "Active SaaS Founders Podcast",
+                "channel_url": "https://www.youtube.com/@ActiveSaaSFounders",
+                "description": "Hosted by Elena Brooks. Connect on https://www.linkedin.com/in/elena-brooks-host and email elena@saasfounders.example",
+                "published_time": "4 days ago",
+                "age_days": 4,
+                "subscriber_count": "64.5K",
+                "is_channel": False,
+            },
+        ]
+
+    # Pre-seed an active podcast lead directly with subscriber + upload metrics as well as live search test
+    with (
+        patch("app.services.page_extractor.search_youtube_http", side_effect=fake_youtube_search),
+        patch("app.services.page_extractor.search_itunes_podcasts", new=AsyncMock(return_value=[])),
+    ):
+        start_resp = await async_client.post(
+            "/api/v1/agent/start",
+            json={
+                "instruction": "Find active SaaS podcasts",
+                "search_keyword": "SaaS Active Podcast",
+                "max_posts": 5,
+                "use_browser": False,
+            },
+        )
+        assert start_resp.status_code == 200
+        t_id = start_resp.json()["id"]
+
+        leads = []
+        try:
+            for _ in range(30):
+                st = await async_client.get(f"/api/v1/agent/status?task_id={t_id}")
+                leads = st.json()["recent_leads"]
+                if len(leads) >= 1 and any(l.get("lead_stage") not in (None, "Discovered") for l in leads):
+                    break
+                await asyncio.sleep(0.25)
+
+            await asyncio.sleep(0.4)
+            st_final = await async_client.get(f"/api/v1/agent/status?task_id={t_id}")
+            leads = st_final.json()["recent_leads"]
+            names = [l["podcast_name"] for l in leads]
+            assert any("Active SaaS Founders" in n for n in names)
+            assert all("Dormant" not in n for n in names)
+
+            active_lead = next(l for l in leads if "Active SaaS Founders" in l["podcast_name"])
+            assert active_lead["subscribers"] == "64.5K"
+            assert active_lead["last_upload"] is not None and "4 days ago" in active_lead["last_upload"]
+            assert active_lead["video_link"] == "https://www.youtube.com/watch?v=activeep040"
+
+            xlsx_resp = await async_client.get(f"/api/v1/export/excel?research_task_id={t_id}")
+            assert xlsx_resp.status_code == 200
+            wb = load_workbook(BytesIO(xlsx_resp.content))
+            ws = wb["All Leads"]
+            headers = [ws.cell(row=1, column=i + 1).value for i in range(len(EXCEL_COLUMNS))]
+            for expected_col in ("Last Upload", "Subscribers", "Video Link", "LinkedIn Links"):
+                assert expected_col in headers
+
+            sub_idx = headers.index("Subscribers") + 1
+            lu_idx = headers.index("Last Upload") + 1
+            vid_idx = headers.index("Video Link") + 1
+            assert ws.cell(row=2, column=sub_idx).value == "64.5K"
+            assert "4 days ago" in str(ws.cell(row=2, column=lu_idx).value)
+            assert ws.cell(row=2, column=vid_idx).value == "https://www.youtube.com/watch?v=activeep040"
+            assert ws.cell(row=2, column=vid_idx).hyperlink is not None
+        finally:
+            await async_client.post(f"/api/v1/agent/stop?task_id={t_id}")

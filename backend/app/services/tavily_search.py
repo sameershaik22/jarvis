@@ -4,6 +4,7 @@ import logging
 import re
 import time
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -25,6 +26,7 @@ async def _search_serper(
     query: str,
     max_results: int = 5,
     include_domains: list[str] | None = None,
+    recent_days: int | None = None,
 ) -> list[dict[str, Any]]:
     """Drop-in Google Search via Serper.dev (2,500 free queries, no credit card)."""
     global _serper_cooldown_until
@@ -42,6 +44,15 @@ async def _search_serper(
         if domains_str and "site:" not in effective_q.lower():
             effective_q = f"{domains_str} {effective_q}"
 
+    payload: dict[str, Any] = {"q": effective_q, "num": min(10, max(1, max_results))}
+    if recent_days is not None and recent_days > 0:
+        if recent_days <= 7:
+            payload["tbs"] = "qdr:w"
+        elif recent_days <= 35:
+            payload["tbs"] = "qdr:m"
+        else:
+            payload["tbs"] = "qdr:y"
+
     try:
         async with httpx.AsyncClient(timeout=6.0) as client:
             resp = await client.post(
@@ -50,7 +61,7 @@ async def _search_serper(
                     "X-API-KEY": settings.serper_api_key.strip(),
                     "Content-Type": "application/json",
                 },
-                json={"q": effective_q, "num": min(10, max(1, max_results))},
+                json=payload,
             )
             if resp.status_code == 200:
                 organic = resp.json().get("organic", [])
@@ -59,6 +70,7 @@ async def _search_serper(
                         "title": item.get("title", ""),
                         "url": item.get("link", ""),
                         "content": item.get("snippet", ""),
+                        "published_date": item.get("date"),
                     }
                     for item in organic[:max_results]
                     if item.get("link")
@@ -79,6 +91,7 @@ async def _search_exa(
     max_results: int = 5,
     include_domains: list[str] | None = None,
     exclude_domains: list[str] | None = None,
+    recent_days: int | None = None,
 ) -> list[dict[str, Any]]:
     """Drop-in semantic web search via Exa.ai ($10/mo free credits, no credit card)."""
     global _exa_cooldown_until
@@ -100,6 +113,9 @@ async def _search_exa(
         payload["includeDomains"] = include_domains
     if exclude_domains:
         payload["excludeDomains"] = exclude_domains
+    if recent_days is not None and recent_days > 0:
+        start_dt = datetime.now(timezone.utc) - timedelta(days=recent_days)
+        payload["startPublishedDate"] = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     try:
         async with httpx.AsyncClient(timeout=7.0) as client:
@@ -242,6 +258,7 @@ async def search_tavily(
     max_results: int = 5,
     include_domains: list[str] | None = None,
     exclude_domains: list[str] | None = None,
+    recent_days: int | None = None,
 ) -> list[dict[str, Any]]:
     """Search Google / Web via Tavily Search API with automatic high-speed public web fallback."""
     global _tavily_cooldown_until
@@ -284,12 +301,12 @@ async def search_tavily(
             logger.warning("Tavily search notice for query '%s': %s. Falling back to resilient web discovery.", cleaned_query, exc)
 
     # 1. Try Serper.dev (2,500 free Google SERP queries, no credit card)
-    res = await _search_serper(cleaned_query, max_results=max_results, include_domains=include_domains)
+    res = await _search_serper(cleaned_query, max_results=max_results, include_domains=include_domains, recent_days=recent_days)
     if res:
         return res
 
     # 2. Try Exa.ai ($10/mo free credits, no credit card)
-    res = await _search_exa(cleaned_query, max_results=max_results, include_domains=include_domains, exclude_domains=exclude_domains)
+    res = await _search_exa(cleaned_query, max_results=max_results, include_domains=include_domains, exclude_domains=exclude_domains, recent_days=recent_days)
     if res:
         return res
 

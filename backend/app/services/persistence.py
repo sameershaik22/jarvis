@@ -76,11 +76,51 @@ def upsert_linkedin_post(
         .filter(LinkedinPost.agency_id == agency_id, LinkedinPost.post_url == post_url)
         .first()
     )
+
+    pub_at = post_data.get("last_upload_at") or post_data.get("published_at")
+    pub_label = post_data.get("last_upload_label") or post_data.get("published_label")
+    sub_count = post_data.get("subscriber_count")
+    li_urls = [canonicalize_url(u) or u for u in (post_data.get("linkedin_urls") or []) if u]
+    if "linkedin.com" in post_url.lower() and post_url not in li_urls:
+        li_urls.insert(0, post_url)
+
+    def _merge_meta(base_meta: dict[str, Any] | None) -> dict[str, Any]:
+        merged = dict(base_meta or {})
+        merged["external_urls"] = list(
+            dict.fromkeys([*(merged.get("external_urls") or []), *(post_data.get("external_urls") or [])])
+        )
+        merged["comments"] = post_data.get("comments", merged.get("comments", []))
+        if sub_count:
+            merged["subscriber_count"] = sub_count
+        if post_data.get("last_upload_label") or (pub_label and str(pub_label).lower() not in ("youtube", "linkedin", "apple podcasts", "web/tavily")):
+            merged["last_upload_label"] = post_data.get("last_upload_label") or pub_label
+        if isinstance(pub_at, datetime):
+            merged["last_upload_iso"] = pub_at.isoformat()
+        if post_data.get("video_url"):
+            merged["latest_video_url"] = post_data["video_url"]
+        if post_data.get("duration_label"):
+            merged["duration_label"] = post_data["duration_label"]
+        existing_li = [u for u in (merged.get("linkedin_urls") or []) if u]
+        for u in li_urls:
+            if u not in existing_li:
+                existing_li.append(u)
+        if existing_li:
+            merged["linkedin_urls"] = existing_li
+        return merged
+
     if existing:
         if post_data.get("post_caption") and len(post_data["post_caption"]) > len(existing.post_caption or ""):
             existing.post_caption = post_data["post_caption"]
         if post_data.get("video_url") and not existing.video_url:
             existing.video_url = post_data["video_url"]
+        if pub_at and not existing.published_at:
+            existing.published_at = pub_at
+        if pub_label and (
+            not existing.published_label
+            or existing.published_label.lower() in ("youtube", "linkedin", "apple podcasts", "web/tavily")
+        ):
+            existing.published_label = str(pub_label)[:120]
+        existing.raw_metadata = _merge_meta(existing.raw_metadata)
         db.flush()
         return existing, False
 
@@ -93,11 +133,9 @@ def upsert_linkedin_post(
         posting_account_url=canonicalize_url(post_data.get("posting_account_url")),
         video_url=post_data.get("video_url"),
         keywords_matched=post_data.get("keywords_matched"),
-        published_label=post_data.get("published_label"),
-        raw_metadata={
-            "external_urls": post_data.get("external_urls", []),
-            "comments": post_data.get("comments", []),
-        },
+        published_at=pub_at if isinstance(pub_at, datetime) else None,
+        published_label=str(pub_label)[:120] if pub_label else None,
+        raw_metadata=_merge_meta(None),
     )
     db.add(post)
     db.flush()
