@@ -8,9 +8,9 @@ from app.services.browser_controller import BrowserController
 from app.services.page_extractor import canonicalize_url, classify_external_links
 
 HOST_PATTERNS = [
-    re.compile(r"(?:hosted by|your host[,:\s]+|podcast host[,:\s]+|host[,:\s]+)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})", re.IGNORECASE),
-    re.compile(r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})\s+(?:hosts|is the host of|welcomes|interviews|presents)", re.IGNORECASE),
-    re.compile(r"(?:with host|with your host)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})", re.IGNORECASE),
+    re.compile(r"(?i:hosted\s+by|your\s+host|podcast\s+host|co-?hosted\s+by|host)[,:\s]+([A-Z][a-zA-Z\-']+(?:\s+[A-Z][a-zA-Z\-']+){1,2})"),
+    re.compile(r"([A-Z][a-zA-Z\-']+(?:\s+[A-Z][a-zA-Z\-']+){1,2})\s+(?i:hosts|is\s+the\s+host\s+of|welcomes|interviews|presents)"),
+    re.compile(r"(?i:with\s+host|with\s+your\s+host)\s+([A-Z][a-zA-Z\-']+(?:\s+[A-Z][a-zA-Z\-']+){1,2})"),
     re.compile(r"^([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2}):\s+[A-Z]", re.MULTILINE),
 ]
 

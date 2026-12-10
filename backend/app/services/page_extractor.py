@@ -160,6 +160,117 @@ GENERIC_SOURCE_LABELS = {
 }
 
 
+def parse_subscriber_number(text: str | None) -> int | None:
+    """Convert subscriber string ('48.2K', '1.25M', '12,400') into an integer for numeric filtering."""
+    if not text or not isinstance(text, str):
+        return None
+    m = re.search(r"(\d[\d,\.]*)\s*([KMBkmb]?)", text.strip())
+    if not m:
+        return None
+    try:
+        num = float(m.group(1).replace(",", ""))
+        suffix = m.group(2).upper()
+        if suffix == "K":
+            num *= 1_000
+        elif suffix == "M":
+            num *= 1_000_000
+        elif suffix == "B":
+            num *= 1_000_000_000
+        return int(num)
+    except Exception:
+        return None
+
+
+def compute_publishing_metrics(
+    episode_dates: list[datetime],
+    reported_total: int | None = None,
+    is_partial_window: bool = False,
+) -> dict[str, Any]:
+    """Compute first/launch episode date, latest date, total episodes, cadence, and launch stage."""
+    clean_dates = sorted(
+        {
+            (d if d.tzinfo else d.replace(tzinfo=timezone.utc))
+            for d in episode_dates
+            if isinstance(d, datetime)
+        }
+    )
+    total_ep = max(len(clean_dates), int(reported_total or 0))
+    if not clean_dates:
+        stage = "Unknown"
+        if total_ep >= 20:
+            stage = "Established"
+        elif 0 < total_ep <= 12:
+            stage = "Newly Launched"
+        return {
+            "first_episode_date": None,
+            "podcast_launch_date": None,
+            "latest_episode_date": None,
+            "total_episodes": total_ep or None,
+            "publishing_frequency": None,
+            "consistency_score": None,
+            "launch_stage": stage,
+        }
+
+    earliest = clean_dates[0]
+    latest = clean_dates[-1]
+    now = datetime.now(timezone.utc)
+    span_days = max(0, (now - earliest).days)
+
+    # Calculate cadence from consecutive episode intervals
+    frequency = "Single Episode"
+    consistency_score = 45
+    if len(clean_dates) >= 2:
+        gaps = [
+            max(0.25, (clean_dates[i] - clean_dates[i - 1]).total_seconds() / 86400.0)
+            for i in range(1, len(clean_dates))
+        ]
+        gaps_sorted = sorted(gaps)
+        median_gap = gaps_sorted[len(gaps_sorted) // 2]
+        if median_gap <= 2.5:
+            frequency = "Daily / Multi-Weekly"
+        elif median_gap <= 9.5:
+            frequency = "Weekly"
+        elif median_gap <= 18.0:
+            frequency = "Bi-Weekly"
+        elif median_gap <= 36.0:
+            frequency = "Monthly"
+        else:
+            frequency = "Irregular"
+
+        # Regularity + recency consistency score (0-100)
+        avg_gap = sum(gaps) / len(gaps)
+        spread = sum(abs(g - avg_gap) for g in gaps) / len(gaps)
+        rel_jitter = spread / max(1.0, avg_gap)
+        cadence_pts = 85 if median_gap <= 35 else 50
+        jitter_penalty = min(35, int(rel_jitter * 25))
+        recency_bonus = 15 if (now - latest).days <= 14 else (8 if (now - latest).days <= 31 else -15)
+        consistency_score = max(10, min(100, cadence_pts - jitter_penalty + recency_bonus))
+
+    # Newly launched vs Established classification
+    # If full RSS was read (or total <= len(clean_dates)), earliest IS exact launch date
+    exact_history = (not is_partial_window) or (reported_total is not None and reported_total <= len(clean_dates) + 2)
+    if exact_history and span_days <= 180 and total_ep <= 20:
+        launch_stage = "Newly Launched"
+    elif total_ep >= 20 or span_days > 180:
+        launch_stage = "Established"
+    elif total_ep <= 12:
+        launch_stage = "Newly Launched"
+    else:
+        launch_stage = "Active"
+
+    first_str = earliest.strftime("%Y-%m-%d")
+    launch_str = first_str if exact_history else f"On or before {first_str}"
+    return {
+        "first_episode_date": first_str if exact_history else None,
+        "podcast_launch_date": launch_str,
+        "latest_episode_date": latest.strftime("%Y-%m-%d"),
+        "total_episodes": total_ep or None,
+        "publishing_frequency": frequency,
+        "consistency_score": consistency_score,
+        "launch_stage": launch_stage,
+    }
+
+
 def parse_subscriber_count(text: str | None) -> str | None:
     """Normalize subscriber text (e.g. '48.2K subscribers') into a clean count string ('48.2K')."""
     if not text or not isinstance(text, str):
@@ -711,32 +822,41 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
 
 
 async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) -> dict[str, Any]:
-    """Fetch public podcast RSS XML feed to extract host, email, website, social links, and latest episode date."""
+    """Fetch public podcast RSS XML feed to extract host, email, website, category, full episode history, and cadence."""
     meta: dict[str, Any] = {
         "emails": [],
         "owner_name": None,
         "website": None,
         "description": "",
         "social_urls": [],
+        "podcast_category": None,
         "last_upload_at": None,
         "last_upload_label": None,
         "last_upload_age_days": None,
         "latest_episode_title": None,
+        "first_episode_date": None,
+        "podcast_launch_date": None,
+        "latest_episode_date": None,
+        "total_episodes": None,
+        "publishing_frequency": None,
+        "consistency_score": None,
+        "launch_stage": None,
     }
     if not feed_url or not feed_url.startswith("http"):
         return meta
     try:
         chunks: list[str] = []
         total_len = 0
-        async with client.stream("GET", feed_url, timeout=4.0) as resp:
+        async with client.stream("GET", feed_url, timeout=6.0) as resp:
             if resp.status_code != 200:
                 return meta
             async for chunk in resp.aiter_text():
                 chunks.append(chunk)
                 total_len += len(chunk)
-                if total_len >= 55000 or "</item>" in chunk:
+                if total_len >= 450000:
                     break
-        xml_chunk = "".join(chunks)[:60000]
+        xml_chunk = "".join(chunks)[:480000]
+        truncated_feed = total_len >= 450000 and "</rss>" not in xml_chunk.lower()
         item_idx = xml_chunk.find("<item")
         channel_xml = xml_chunk[:item_idx] if item_idx != -1 else xml_chunk
         first_item_xml = ""
@@ -755,6 +875,10 @@ async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) 
         if m_owner:
             meta["owner_name"] = html_lib.unescape(m_owner.group(1).strip())
 
+        m_cat = re.search(r'<itunes:category[^>]+text=["\']([^"\']+)["\']', channel_xml, re.IGNORECASE)
+        if m_cat:
+            meta["podcast_category"] = html_lib.unescape(m_cat.group(1).strip())
+
         m_link = re.search(r"<link>(?:<!\[CDATA\[)?(https?://[^<\]]+)(?:\]\]>)?</link>", channel_xml, re.IGNORECASE)
         if m_link:
             raw_link = html_lib.unescape(m_link.group(1).strip())
@@ -764,6 +888,16 @@ async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) 
         m_desc = re.search(r"<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>", channel_xml, re.IGNORECASE | re.DOTALL)
         desc_raw = html_lib.unescape(BeautifulSoup(m_desc.group(1), "lxml").get_text(" ", strip=True)) if m_desc else ""
         meta["description"] = desc_raw[:800]
+
+        # Parse all episode <pubDate> entries across the feed
+        item_blocks = re.findall(r"<item\b[^>]*>(.*?)</item>", xml_chunk, re.IGNORECASE | re.DOTALL)
+        episode_dates: list[datetime] = []
+        for blk in item_blocks:
+            m_pub = re.search(r"<pubDate>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</pubDate>", blk, re.IGNORECASE | re.DOTALL)
+            if m_pub:
+                pub_dt, _, _ = parse_upload_date(html_lib.unescape(m_pub.group(1).strip()))
+                if pub_dt:
+                    episode_dates.append(pub_dt)
 
         if first_item_xml:
             m_pub = re.search(r"<pubDate>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</pubDate>", first_item_xml, re.IGNORECASE | re.DOTALL)
@@ -776,6 +910,14 @@ async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) 
             m_ep_t = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", first_item_xml, re.IGNORECASE | re.DOTALL)
             if m_ep_t:
                 meta["latest_episode_title"] = html_lib.unescape(re.sub(r"\s+", " ", m_ep_t.group(1)).strip())[:160]
+
+        if episode_dates or item_blocks:
+            pub_metrics = compute_publishing_metrics(
+                episode_dates,
+                reported_total=len(item_blocks),
+                is_partial_window=truncated_feed,
+            )
+            meta.update(pub_metrics)
 
         scan_xml = channel_xml + "\n" + first_item_xml
         for em in extract_emails_from_text(scan_xml):
@@ -869,6 +1011,17 @@ async def search_itunes_podcasts(
                         caption_parts.append(f"Contact: {', '.join(emails[:2])}")
 
                     ep_title = rss_meta.get("latest_episode_title") or f"{pod_name} — Official Show"
+                    track_cnt = r.get("trackCount")
+                    tot_episodes = rss_meta.get("total_episodes") or (int(track_cnt) if track_cnt else None)
+                    pod_category = rss_meta.get("podcast_category") or r.get("primaryGenreName")
+                    if not pod_category and isinstance(r.get("genres"), list):
+                        non_gen = [g for g in r["genres"] if isinstance(g, str) and g.lower() != "podcasts"]
+                        if non_gen:
+                            pod_category = non_gen[0]
+                    launch_stage = rss_meta.get("launch_stage")
+                    if not launch_stage and tot_episodes is not None:
+                        launch_stage = "Established" if tot_episodes >= 20 else ("Newly Launched" if tot_episodes <= 12 else "Active")
+
                     items.append({
                         "post_url": apple_url or website or feed_url,
                         "post_caption": " ".join(caption_parts),
@@ -881,6 +1034,14 @@ async def search_itunes_podcasts(
                         "last_upload_at": last_up_dt,
                         "last_upload_label": last_up_lbl,
                         "age_days": last_up_age,
+                        "first_episode_date": rss_meta.get("first_episode_date"),
+                        "podcast_launch_date": rss_meta.get("podcast_launch_date"),
+                        "latest_episode_date": rss_meta.get("latest_episode_date"),
+                        "total_episodes": tot_episodes,
+                        "publishing_frequency": rss_meta.get("publishing_frequency"),
+                        "consistency_score": rss_meta.get("consistency_score"),
+                        "launch_stage": launch_stage,
+                        "podcast_category": pod_category,
                         "keywords_matched": [cleaned_q, "podcast"],
                         "external_urls": list(dict.fromkeys(ext_urls)),
                         "comments": [],
@@ -1003,12 +1164,24 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
             if cu not in linkedin_urls:
                 linkedin_urls.append(cu)
 
-    # Also extract any latest videos present in channel ytInitialData
+    # Also extract recent videos, total video count, and podcast tab signals present in channel ytInitialData
     latest_video_url = None
     latest_episode_title = None
     last_upload_at = None
     last_upload_label = None
     last_upload_age_days = None
+    episode_dates: list[datetime] = []
+    has_podcasts_tab = bool(re.search(r'"tabRenderer":\s*\{[^}]*?"title":\s*"Podcasts"', combined_text))
+    total_videos_hint: int | None = None
+    m_vc = re.search(r'"(?:videoCountText|videosCountText)":\s*\{[^}]*?(?:"simpleText"|"content"):\s*"([\d,]+)\s+videos?"', combined_text, re.IGNORECASE)
+    if not m_vc:
+        m_vc = re.search(r'\b([\d,]+)\s+videos?\b', combined_text, re.IGNORECASE)
+    if m_vc:
+        try:
+            total_videos_hint = int(m_vc.group(1).replace(",", ""))
+        except ValueError:
+            pass
+
     for s_txt in script_texts:
         pos = s_txt.find("ytInitialData")
         if pos != -1:
@@ -1020,12 +1193,14 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
                     yt_vids = _extract_yt_results_from_data(yt_data)
                     for v in yt_vids:
                         if not v.get("is_channel") and v.get("video_url"):
-                            latest_video_url = v.get("video_url")
-                            latest_episode_title = v.get("title")
-                            last_upload_at = v.get("published_at")
-                            last_upload_label = v.get("published_time")
-                            last_upload_age_days = v.get("age_days")
-                            break
+                            if not latest_video_url:
+                                latest_video_url = v.get("video_url")
+                                latest_episode_title = v.get("title")
+                                last_upload_at = v.get("published_at")
+                                last_upload_label = v.get("published_time")
+                                last_upload_age_days = v.get("age_days")
+                            if isinstance(v.get("published_at"), datetime):
+                                episode_dates.append(v["published_at"])
                 except Exception:
                     pass
         if latest_video_url:
@@ -1041,6 +1216,9 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
         "last_upload_at": last_upload_at,
         "last_upload_label": last_upload_label,
         "last_upload_age_days": last_upload_age_days,
+        "episode_dates": episode_dates,
+        "total_videos_hint": total_videos_hint,
+        "has_podcasts_tab": has_podcasts_tab,
         "emails": emails,
         "websites": [w for w in websites if "linkedin.com" not in w.lower()][:10],
         "linkedin_urls": linkedin_urls[:6],
@@ -1049,11 +1227,86 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
     }
 
 
+async def fetch_youtube_video_details(video_url: str | None) -> dict[str, Any]:
+    """Fetch full YouTube Watch page description, host, emails, website, LinkedIn URLs, category, and exact publish date."""
+    out: dict[str, Any] = {
+        "description": "",
+        "emails": [],
+        "websites": [],
+        "linkedin_urls": [],
+        "host_candidate": None,
+        "podcast_category": None,
+        "published_at": None,
+        "published_label": None,
+        "subscriber_count": None,
+    }
+    if not video_url or ("youtube.com/watch" not in video_url.lower() and "youtu.be/" not in video_url.lower()):
+        return out
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers=headers) as client:
+            resp = await client.get(video_url)
+            if resp.status_code != 200:
+                return out
+            raw_html = resp.text
+
+            m_desc = re.search(r'"shortDescription":\s*"((?:\\.|[^"\\])*)"', raw_html)
+            desc_txt = ""
+            if m_desc:
+                try:
+                    desc_txt = json.loads(f'"{m_desc.group(1)}"')
+                except Exception:
+                    desc_txt = m_desc.group(1).replace("\\n", "\n")
+            out["description"] = desc_txt[:4000]
+
+            m_cat = re.search(r'"category":\s*"([^"]+)"', raw_html)
+            if m_cat:
+                out["podcast_category"] = html_lib.unescape(m_cat.group(1).strip())
+
+            m_pub = re.search(r'"(?:publishDate|uploadDate)":\s*"(\d{4}-\d{2}-\d{2}[^"]*)"', raw_html)
+            if m_pub:
+                p_dt, p_lbl, _ = parse_upload_date(m_pub.group(1))
+                out["published_at"] = p_dt
+                out["published_label"] = p_lbl
+
+            m_sub = re.search(r'"subscriberCountText":\s*\{[^}]*?"simpleText":\s*"([^"]+)"', raw_html)
+            if m_sub:
+                out["subscriber_count"] = parse_subscriber_count(m_sub.group(1))
+
+            scan_blob = desc_txt + "\n" + raw_html[:12000]
+            out["emails"] = extract_emails_from_text(desc_txt)
+            for u in extract_urls_from_text(desc_txt):
+                cu = canonicalize_url(u)
+                if not cu:
+                    continue
+                low = cu.lower()
+                if "linkedin.com/in/" in low or "linkedin.com/company/" in low:
+                    if cu not in out["linkedin_urls"]:
+                        out["linkedin_urls"].append(cu)
+                elif is_safe_company_website(cu) and cu not in out["websites"]:
+                    out["websites"].append(cu)
+
+            m_host = re.search(
+                r"(?:hosted by|your host[,:\s]+|host[,:\s]+|creator[,:\s]+)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})",
+                desc_txt or scan_blob,
+                re.IGNORECASE,
+            )
+            if m_host:
+                out["host_candidate"] = m_host.group(1).strip()
+    except Exception as exc:
+        logger.debug("fetch_youtube_video_details notice for '%s': %s", video_url, exc)
+    return out
+
+
 async def fetch_youtube_channel_metrics(
     channel_url: str | None,
     video_url: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch subscriber count, latest video URL, last upload date, emails, and LinkedIn links for a YouTube channel."""
+    """Fetch subscriber count, multi-video cadence, launch estimate, latest video URL, emails, and LinkedIn links."""
     out: dict[str, Any] = {
         "subscriber_count": None,
         "last_upload_at": None,
@@ -1061,6 +1314,15 @@ async def fetch_youtube_channel_metrics(
         "last_upload_age_days": None,
         "latest_video_url": video_url,
         "latest_episode_title": None,
+        "first_episode_date": None,
+        "podcast_launch_date": None,
+        "latest_episode_date": None,
+        "total_episodes": None,
+        "publishing_frequency": None,
+        "consistency_score": None,
+        "launch_stage": None,
+        "podcast_category": None,
+        "is_podcast_channel": False,
         "emails": [],
         "websites": [],
         "linkedin_urls": [],
@@ -1079,8 +1341,11 @@ async def fetch_youtube_channel_metrics(
         "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
     }
     clean_base = base_url.split("?")[0].rstrip("/")
+    collected_dates: list[datetime] = []
+    total_videos_hint: int | None = None
+
     try:
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=5.5, follow_redirects=True, headers=headers) as client:
             for suffix in ("/videos", "/about"):
                 try:
                     resp = await client.get(clean_base + suffix)
@@ -1099,6 +1364,12 @@ async def fetch_youtube_channel_metrics(
                         out["last_upload_at"] = parsed["last_upload_at"]
                         out["last_upload_label"] = parsed.get("last_upload_label")
                         out["last_upload_age_days"] = parsed.get("last_upload_age_days")
+                    if parsed.get("episode_dates"):
+                        collected_dates.extend(parsed["episode_dates"])
+                    if parsed.get("total_videos_hint"):
+                        total_videos_hint = max(total_videos_hint or 0, int(parsed["total_videos_hint"]))
+                    if parsed.get("has_podcasts_tab") or "podcast" in (parsed.get("channel_name") or "").lower():
+                        out["is_podcast_channel"] = True
                     for em in parsed.get("emails", []):
                         if em not in out["emails"]:
                             out["emails"].append(em)
@@ -1110,32 +1381,66 @@ async def fetch_youtube_channel_metrics(
                             out["linkedin_urls"].append(lu)
                     if parsed.get("host_candidate") and not out["host_candidate"]:
                         out["host_candidate"] = parsed["host_candidate"]
-                    # If /videos already gave us subscribers and last upload, skip /about unless we have no emails/links
                     if suffix == "/videos" and out["subscriber_count"] and out["last_upload_at"] and (out["emails"] or out["linkedin_urls"]):
                         break
                 except Exception:
                     continue
 
-            # If last_upload_at still missing and we have channel_id, query lightweight YouTube RSS Atom feed
-            if not out["last_upload_at"] and out["channel_id"]:
+            # Query lightweight YouTube RSS Atom feed (gives exact ISO timestamps for newest 15 videos!)
+            if out["channel_id"]:
                 try:
                     feed_resp = await client.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={out['channel_id']}")
                     if feed_resp.status_code == 200 and "<entry>" in feed_resp.text:
-                        first_entry = feed_resp.text.split("<entry>", 1)[1].split("</entry>", 1)[0]
-                        m_pub = re.search(r"<published>(.*?)</published>", first_entry)
-                        if m_pub:
-                            pub_dt, pub_lbl, pub_age = parse_upload_date(m_pub.group(1).strip())
-                            out["last_upload_at"] = pub_dt
-                            out["last_upload_label"] = pub_lbl
-                            out["last_upload_age_days"] = pub_age
-                        m_vid_link = re.search(r'<link[^>]+href="(https://www\.youtube\.com/watch\?v=[^"]+)"', first_entry)
-                        if m_vid_link and not out["latest_video_url"]:
-                            out["latest_video_url"] = canonicalize_url(m_vid_link.group(1))
-                        m_title = re.search(r"<title>(.*?)</title>", first_entry)
-                        if m_title and not out["latest_episode_title"]:
-                            out["latest_episode_title"] = html_lib.unescape(m_title.group(1).strip())
+                        entries = feed_resp.text.split("<entry>")[1:]
+                        for idx, entry in enumerate(entries[:15]):
+                            m_pub = re.search(r"<published>(.*?)</published>", entry)
+                            if m_pub:
+                                pub_dt, pub_lbl, pub_age = parse_upload_date(m_pub.group(1).strip())
+                                if pub_dt:
+                                    collected_dates.append(pub_dt)
+                                if idx == 0 and not out["last_upload_at"]:
+                                    out["last_upload_at"] = pub_dt
+                                    out["last_upload_label"] = pub_lbl
+                                    out["last_upload_age_days"] = pub_age
+                            if idx == 0:
+                                m_vid_link = re.search(r'<link[^>]+href="(https://www\.youtube\.com/watch\?v=[^"]+)"', entry)
+                                if m_vid_link and not out["latest_video_url"]:
+                                    out["latest_video_url"] = canonicalize_url(m_vid_link.group(1))
+                                m_title = re.search(r"<title>(.*?)</title>", entry)
+                                if m_title and not out["latest_episode_title"]:
+                                    out["latest_episode_title"] = html_lib.unescape(m_title.group(1).strip())
                 except Exception:
                     pass
+
+            if len(collected_dates) >= 3:
+                out["is_podcast_channel"] = True
+
+            if collected_dates or total_videos_hint:
+                pub_metrics = compute_publishing_metrics(
+                    collected_dates,
+                    reported_total=total_videos_hint,
+                    is_partial_window=bool(total_videos_hint and total_videos_hint > len(collected_dates)),
+                )
+                out.update(pub_metrics)
+
+            # Enrich from latest video watch page if emails or LinkedIn links are still missing
+            if (out["latest_video_url"] and (not out["emails"] or not out["linkedin_urls"] or not out["websites"])):
+                v_details = await fetch_youtube_video_details(out["latest_video_url"])
+                for em in v_details.get("emails", []):
+                    if em not in out["emails"]:
+                        out["emails"].append(em)
+                for w in v_details.get("websites", []):
+                    if w not in out["websites"]:
+                        out["websites"].append(w)
+                for lu in v_details.get("linkedin_urls", []):
+                    if lu not in out["linkedin_urls"]:
+                        out["linkedin_urls"].append(lu)
+                if v_details.get("host_candidate") and not out["host_candidate"]:
+                    out["host_candidate"] = v_details["host_candidate"]
+                if v_details.get("podcast_category") and not out["podcast_category"]:
+                    out["podcast_category"] = v_details["podcast_category"]
+                if v_details.get("subscriber_count") and not out["subscriber_count"]:
+                    out["subscriber_count"] = v_details["subscriber_count"]
     except Exception as exc:
         logger.debug("fetch_youtube_channel_metrics notice for '%s': %s", channel_url, exc)
     return out

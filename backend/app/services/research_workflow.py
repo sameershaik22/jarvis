@@ -29,6 +29,7 @@ from app.services.page_extractor import (
     fetch_youtube_channel_metrics,
     is_active_within_days,
     parse_linkedin_posts_from_html,
+    parse_subscriber_number,
     parse_upload_date,
     parse_youtube_search_results_from_html,
 )
@@ -43,7 +44,7 @@ from app.services.persistence import (
     upsert_quality_assessment,
     upsert_task_lead,
 )
-from app.services.video_quality import assess_podcast_video
+from app.services.video_quality import assess_podcast_video, evaluate_lead_quality_and_opportunity
 
 logger = logging.getLogger(__name__)
 
@@ -341,9 +342,19 @@ class ResearchWorkflowManager:
         quality_threshold: int | None = None,
         use_browser: bool = True,
         agency_id: str = "default",
+        prompt_plan: dict[str, Any] | None = None,
     ) -> ResearchTask:
         settings = get_settings()
-        keyword = (search_keyword or settings.default_search_keyword).strip() or "Real Estate Podcast"
+        if prompt_plan is None:
+            prompt_plan = await ai_planner.analyze_prompt_requirements(
+                instruction or search_keyword or settings.default_search_keyword
+            )
+        keyword = (
+            (search_keyword.strip() if search_keyword and search_keyword.strip() else None)
+            or prompt_plan.get("topic")
+            or settings.default_search_keyword
+        )
+        keyword = str(keyword).strip() or "Real Estate Podcast"
         limit = max_posts or settings.max_posts_per_run
         threshold = quality_threshold if quality_threshold is not None else settings.quality_threshold
 
@@ -358,7 +369,7 @@ class ResearchWorkflowManager:
                 progress=0,
                 max_posts=limit,
                 quality_threshold=threshold,
-                checkpoint_data={"stage": "init", "processed_urls": []},
+                checkpoint_data={"stage": "init", "processed_urls": [], "prompt_plan": prompt_plan},
             )
             db.add(task)
             db.commit()
@@ -655,8 +666,8 @@ class ResearchWorkflowManager:
             agency_id=agency_id,
         )
 
-        # If video is rejected, mark lead Rejected and stop prospecting this item
-        if qa.qualification_status == "Rejected":
+        # Reject early ONLY if content is not a podcast (or explicit captured video frames failed badly)
+        if not qa_res.is_podcast or (bool(frames) and qa.qualification_status == "Rejected"):
             upsert_task_lead(
                 db=db,
                 research_task_id=task_id,
@@ -731,10 +742,39 @@ class ResearchWorkflowManager:
                     meta_copy["linkedin_urls"] = li_list
                     ext_list = list(dict.fromkeys([*(post_data.get("external_urls") or []), *yt_metrics["linkedin_urls"]]))
                     post_data["external_urls"] = ext_list
+                for rk in (
+                    "first_episode_date",
+                    "podcast_launch_date",
+                    "latest_episode_date",
+                    "total_episodes",
+                    "publishing_frequency",
+                    "consistency_score",
+                    "launch_stage",
+                    "podcast_category",
+                ):
+                    if yt_metrics.get(rk) is not None and not meta_copy.get(rk):
+                        meta_copy[rk] = yt_metrics[rk]
+                        post_data[rk] = yt_metrics[rk]
+                if yt_metrics.get("latest_episode_title") and (
+                    not orig_res.episode_title or "Official Show" in orig_res.episode_title
+                ):
+                    orig_res.episode_title = yt_metrics["latest_episode_title"]
                 if yt_metrics.get("emails"):
                     post_data["rss_emails"] = list(dict.fromkeys([*(post_data.get("rss_emails") or []), *yt_metrics["emails"]]))
                 if yt_metrics.get("host_candidate") and not post_data.get("rss_host_name"):
                     post_data["rss_host_name"] = yt_metrics["host_candidate"]
+                for rk in (
+                    "first_episode_date",
+                    "podcast_launch_date",
+                    "latest_episode_date",
+                    "total_episodes",
+                    "publishing_frequency",
+                    "consistency_score",
+                    "launch_stage",
+                    "podcast_category",
+                ):
+                    if yt_metrics.get(rk) is not None and not meta_copy.get(rk):
+                        meta_copy[rk] = yt_metrics[rk]
                 post.raw_metadata = meta_copy
                 db.flush()
             except Exception as enrich_err:
@@ -946,7 +986,7 @@ class ResearchWorkflowManager:
             if c.source_url:
                 add_evidence(db, task_id, "contact", c_obj.id, c.source_url, c.source_type, c.notes, agency_id=agency_id)
 
-        # Consolidate all verified LinkedIn & video links in post metadata for Excel/Dashboard display
+        # Consolidate all verified LinkedIn & video links + Lead Score / Production Opportunity
         final_meta = dict(post.raw_metadata or {})
         li_collected = [u for u in (final_meta.get("linkedin_urls") or []) if u]
         for cand_li in (
@@ -962,12 +1002,83 @@ class ResearchWorkflowManager:
             final_meta["linkedin_urls"] = li_collected
         if post.video_url and not final_meta.get("latest_video_url"):
             final_meta["latest_video_url"] = post.video_url
+        if primary_contact and primary_contact.contact_page and not final_meta.get("contact_page"):
+            final_meta["contact_page"] = primary_contact.contact_page
+
+        for rk in (
+            "first_episode_date",
+            "podcast_launch_date",
+            "latest_episode_date",
+            "total_episodes",
+            "publishing_frequency",
+            "consistency_score",
+            "launch_stage",
+            "podcast_category",
+        ):
+            if post_data.get(rk) is not None and not final_meta.get(rk):
+                final_meta[rk] = post_data[rk]
+
+        eff_host_li = comp_res.host_linkedin_url or host_res.host_linkedin_url
+        eff_website = comp_res.official_website or (primary_contact.official_website if primary_contact else None)
+        eff_email = primary_contact.email if primary_contact else None
+        eff_contact_page = final_meta.get("contact_page") or (primary_contact.contact_page if primary_contact else None)
+        eff_age_days = post_data.get("age_days")
+        if eff_age_days is None and post.published_at:
+            pub_tz = post.published_at if post.published_at.tzinfo else post.published_at.replace(tzinfo=timezone.utc)
+            eff_age_days = max(0, (datetime.now(timezone.utc) - pub_tz).days)
+
+        lead_score, prod_opportunity = evaluate_lead_quality_and_opportunity(
+            is_podcast=qa_res.is_podcast,
+            is_topic_match=qa_res.is_topic_match,
+            has_youtube_or_rss=bool(orig_res.youtube_channel_url or post_data.get("is_podcast_source")),
+            subscriber_count=final_meta.get("subscriber_count"),
+            total_episodes=final_meta.get("total_episodes"),
+            publishing_frequency=final_meta.get("publishing_frequency"),
+            podcast_category=final_meta.get("podcast_category"),
+            launch_stage=final_meta.get("launch_stage"),
+            host_name=host_person.full_name if host_person else None,
+            host_linkedin_url=eff_host_li,
+            company_name=effective_company_name,
+            company_website=eff_website,
+            company_linkedin_url=comp_res.company_linkedin_url,
+            business_email=eff_email,
+            email_category=primary_contact.email_category if primary_contact else None,
+            contact_page=eff_contact_page,
+            video_quality=qa.video_quality,
+            lighting=qa.lighting,
+            active_age_days=eff_age_days,
+        )
+        final_meta["lead_score"] = lead_score
+        final_meta["production_opportunity"] = prod_opportunity
         post.raw_metadata = final_meta
 
-        if qa.qualification_status == "Qualified" and not (orig_res.manual_review_required or ver.manual_review_required):
+        # Lead-first qualification in Cloud Autonomous Mode (no local frames captured):
+        # Never block real niche-matching podcast leads with actionable host/business/email data
+        has_actionable_reach = bool(host_person and (eff_email or eff_host_li or eff_website))
+        if (
+            not frames
+            and qa_res.is_podcast
+            and qa_res.is_topic_match
+            and lead_score >= 65
+            and has_actionable_reach
+        ):
+            qa.qualification_status = "Qualified"
+            if lead_score >= qa.video_score:
+                qa.video_score = lead_score
+            if "Lead qualified based on host/business/contact completeness" not in (qa.assessment_notes or ""):
+                qa.assessment_notes = f"{qa.assessment_notes} Lead qualified based on host/business/contact completeness (lead_score={lead_score}/100)."
+            db.flush()
+
+        if qa.qualification_status == "Qualified" and (
+            has_actionable_reach or not (orig_res.manual_review_required or ver.manual_review_required)
+        ):
             final_stage = "Qualified"
-        elif primary_contact and primary_contact.email and qa.qualification_status == "Qualified":
+        elif primary_contact and primary_contact.email and qa.qualification_status != "Rejected":
             final_stage = "Email Found"
+        elif effective_company_name or eff_website:
+            final_stage = "Company Found"
+        elif host_person:
+            final_stage = "Host Identified"
         else:
             final_stage = "Needs Review"
 
@@ -1008,6 +1119,7 @@ class ResearchWorkflowManager:
         cancelled_exc = False
 
         db = SessionLocal()
+        prompt_plan: dict[str, Any] = {}
         try:
             task = db.query(ResearchTask).filter(ResearchTask.id == task_id).first()
             if not task:
@@ -1015,14 +1127,25 @@ class ResearchWorkflowManager:
             keyword = task.search_keyword
             threshold = task.quality_threshold
             agency_id = task.agency_id
+            ckpt = task.checkpoint_data if isinstance(task.checkpoint_data, dict) else {}
+            prompt_plan = ckpt.get("prompt_plan") if isinstance(ckpt.get("prompt_plan"), dict) else {}
             task.task_status = "running"
             task.started_at = datetime.now(timezone.utc)
             db.commit()
         finally:
             db.close()
 
+        if prompt_plan:
+            await self._log(
+                task_id,
+                "prompt_analysis",
+                "plan",
+                f"Prompt filters applied: {prompt_plan.get('summary') or keyword}",
+                progress=4,
+            )
+
         try:
-            await self._log(task_id, "browser_init", "start", f"Starting browser research for '{keyword}'.", progress=5)
+            await self._log(task_id, "browser_init", "start", f"Starting research for '{keyword}'.", progress=5)
 
             active_browser = None
             browser_started = False
@@ -1083,7 +1206,23 @@ class ResearchWorkflowManager:
             seen_emails: set[str] = set()
             seen_host_names: set[str] = set()
             yt_channel_cache: dict[str, dict[str, Any]] = {}
-            active_max_days = max(1, int(getattr(settings, "research_active_max_days", 31) or 31))
+            active_max_days = max(
+                1,
+                int(prompt_plan.get("active_within_days") or getattr(settings, "research_active_max_days", 31) or 31),
+            )
+            country_code_plan = str(prompt_plan.get("country_code") or "US").upper()
+            launch_filter = str(prompt_plan.get("launch_stage") or "any")
+            min_subs_plan = prompt_plan.get("min_subscribers")
+            max_subs_plan = prompt_plan.get("max_subscribers")
+            min_ep_plan = prompt_plan.get("min_episodes")
+            max_ep_plan = prompt_plan.get("max_episodes")
+            freq_filter = prompt_plan.get("publishing_frequency")
+            platforms_plan = prompt_plan.get("platforms") or ["youtube", "linkedin", "rss"]
+            plan_queries = [str(q).strip() for q in (prompt_plan.get("search_queries") or []) if str(q).strip()]
+            if plan_queries:
+                for idx_q, pq in enumerate(plan_queries):
+                    if pq not in SEARCH_KEYWORDS:
+                        SEARCH_KEYWORDS.insert(min(idx_q + 1, len(SEARCH_KEYWORDS)), pq)
 
             def _yt_item_to_candidate(y: dict[str, Any], kw_label: str) -> dict[str, Any] | None:
                 candidate_url = y.get("video_url") or y.get("channel_url")
@@ -1247,8 +1386,9 @@ class ResearchWorkflowManager:
                         except Exception as yt_fallback_err:
                             logger.debug("YouTube web fallback error: %s", yt_fallback_err)
 
-                # 2. LinkedIn Discovery (Dedicated LinkedIn Tab in existing Chrome window if active, or Cloud Web Discovery)
-                if browser_started and getattr(active_browser, "is_active", False):
+                # 2. LinkedIn Discovery (Dedicated LinkedIn Tab in Chrome if active, or Cloud Web Discovery with login-gate fallback)
+                use_cloud_li = not (browser_started and getattr(active_browser, "is_active", False))
+                if "linkedin" in platforms_plan and browser_started and getattr(active_browser, "is_active", False):
                     li_search_url = build_linkedin_video_search_url(current_kw)
                     await self._log(
                         task_id,
@@ -1261,15 +1401,16 @@ class ResearchWorkflowManager:
                     try:
                         li_nav = await active_browser.open_url(li_search_url, screenshot_label=f"li_search_{cycle}")
                         if li_nav.gate and li_nav.gate.restricted:
+                            use_cloud_li = True
                             await self._log(
                                 task_id,
                                 "access_gate",
                                 li_nav.gate.gate_type or "login_wall",
-                                f"LinkedIn login page open in Chrome. Sign in when convenient to enable full LinkedIn feed scraping. YouTube & public podcast network research continues seamlessly.",
+                                f"LinkedIn login gate detected in Chrome. Automatically switching LinkedIn discovery to Cloud Web Search while YouTube & Podcast directories continue.",
                                 url=li_nav.url,
                                 level="WARNING",
                                 screenshot_path=li_nav.screenshot_path,
-                                )
+                            )
                         elif li_nav.success:
                             for scroll_idx in range(2):
                                 if is_stop() or not await self._wait_if_paused(task_id, ctx):
@@ -1301,9 +1442,11 @@ class ResearchWorkflowManager:
                                     batch_candidates.append(item)
                                 await active_browser.scroll("down", 800)
                     except Exception as li_err:
+                        use_cloud_li = True
                         logger.warning("LinkedIn search step encountered error: %s", li_err)
-                else:
-                    # Cloud LinkedIn Discovery via targeted web search (past 1 month active filter)
+
+                if "linkedin" in platforms_plan and use_cloud_li:
+                    # Cloud LinkedIn Discovery via targeted web search (separating /posts/ from /in/ profiles cleanly)
                     try:
                         from app.services.tavily_search import search_tavily
                         from urllib.parse import quote_plus
@@ -1332,9 +1475,12 @@ class ResearchWorkflowManager:
                             post_u = r.get("url", "")
                             if not post_u or post_u in seen_urls:
                                 continue
-                            if not ("linkedin.com/posts" in post_u or "linkedin.com/feed" in post_u or "linkedin.com/in" in post_u):
+                            is_post_url = ("linkedin.com/posts" in post_u or "linkedin.com/feed" in post_u or "linkedin.com/pulse" in post_u)
+                            is_profile_url = "linkedin.com/in/" in post_u
+                            if not (is_post_url or is_profile_url):
                                 continue
                             content = r.get("content") or ""
+                            raw_title = r.get("title") or ""
                             pub_raw = r.get("published_date")
                             if not pub_raw:
                                 m_sn_date = re.search(r"(\d+\s+(?:hour|day|week|month|year)s?\s+ago|[A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})", content)
@@ -1345,7 +1491,6 @@ class ResearchWorkflowManager:
                             )
                             if not is_act:
                                 continue
-                            raw_title = r.get("title") or ""
                             acct_m = re.search(r"^([^|\-:–—]+?)(?:\s+(?:on\s+LinkedIn|[-|–—]|\–|\—))", raw_title)
                             acct = acct_m.group(1).strip() if acct_m else raw_title.split("-")[0].strip()[:50]
                             if not acct or acct.lower() in ("linkedin", "post", "activity", "video"):
@@ -1360,10 +1505,11 @@ class ResearchWorkflowManager:
                                 seen_channel_names.add(clean_acct)
                             batch_candidates.append({
                                 "post_url": post_u,
-                                "post_caption": content or raw_title,
+                                "post_caption": f"{raw_title}. {content}".strip(),
                                 "posting_account": acct,
-                                "posting_account_url": post_u if "linkedin.com/in" in post_u else None,
-                                "video_url": post_u,
+                                "posting_account_url": post_u if is_profile_url else None,
+                                "host_linkedin_url": post_u if is_profile_url else None,
+                                "video_url": post_u if is_post_url else None,
                                 "has_video_element": True,
                                 "published_at": pub_dt,
                                 "published_label": pub_norm or "LinkedIn",
@@ -1375,23 +1521,16 @@ class ResearchWorkflowManager:
                                 "linkedin_urls": [post_u],
                                 "comments": [],
                                 "podcast_name": pod_name,
-                                "episode_title": raw_title[:100],
+                                "episode_title": raw_title[:120],
                             })
                     except Exception as li_err:
                         logger.warning("Cloud LinkedIn search encountered error: %s", li_err)
 
                 # 3. Cloud Podcast Directory & RSS Discovery (Apple Podcasts API + RSS Feed Metadata - 100% Cloud-Reliable)
-                if not is_stop():
+                if not is_stop() and ("rss" in platforms_plan or "youtube" in platforms_plan):
                     try:
                         from app.services.page_extractor import search_itunes_podcasts
-                        kw_lower = keyword.lower()
-                        country_code = "US"
-                        if "in uk" in kw_lower or "uk based" in kw_lower:
-                            country_code = "GB"
-                        elif "in india" in kw_lower:
-                            country_code = "IN"
-                        elif "in canada" in kw_lower:
-                            country_code = "CA"
+                        country_code = country_code_plan or "US"
 
                         itunes_offset = ((cycle - 1) % 5) * 6
                         await self._log(
@@ -1538,6 +1677,18 @@ class ResearchWorkflowManager:
                         if yt_metrics.get("linkedin_urls"):
                             candidate["linkedin_urls"] = list(dict.fromkeys([*(candidate.get("linkedin_urls") or []), *yt_metrics["linkedin_urls"]]))
                             candidate["external_urls"] = list(dict.fromkeys([*(candidate.get("external_urls") or []), *yt_metrics["linkedin_urls"]]))
+                        for rk in (
+                            "first_episode_date",
+                            "podcast_launch_date",
+                            "latest_episode_date",
+                            "total_episodes",
+                            "publishing_frequency",
+                            "consistency_score",
+                            "launch_stage",
+                            "podcast_category",
+                        ):
+                            if yt_metrics.get(rk) is not None and not candidate.get(rk):
+                                candidate[rk] = yt_metrics[rk]
                         if yt_metrics.get("emails"):
                             candidate["rss_emails"] = list(dict.fromkeys([*(candidate.get("rss_emails") or []), *yt_metrics["emails"]]))
                         if yt_metrics.get("host_candidate") and not candidate.get("rss_host_name"):
@@ -1552,6 +1703,30 @@ class ResearchWorkflowManager:
                             f"Skipped inactive podcast '{channel_name}' (last upload: {candidate.get('last_upload_label') or f'{eff_age}d ago'} > {active_max_days} days).",
                             url=target_url,
                         )
+                        continue
+
+                    # Enforce user prompt filters (subscribers, launch stage, episodes, frequency) when known
+                    sub_num = parse_subscriber_number(candidate.get("subscriber_count"))
+                    if min_subs_plan and sub_num is not None and sub_num < int(min_subs_plan):
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' ({candidate.get('subscriber_count')} < min {min_subs_plan} subs).", url=target_url)
+                        continue
+                    if max_subs_plan and sub_num is not None and sub_num > int(max_subs_plan):
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' ({candidate.get('subscriber_count')} > max {max_subs_plan} subs).", url=target_url)
+                        continue
+                    tot_ep_c = candidate.get("total_episodes")
+                    l_stage_c = candidate.get("launch_stage")
+                    if launch_filter == "newly_launched" and l_stage_c == "Established":
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' (Established show; user requested newly launched).", url=target_url)
+                        continue
+                    if launch_filter == "established" and l_stage_c == "Newly Launched":
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' (Newly Launched; user requested established).", url=target_url)
+                        continue
+                    if min_ep_plan and tot_ep_c is not None and int(tot_ep_c) < int(min_ep_plan):
+                        continue
+                    if max_ep_plan and tot_ep_c is not None and int(tot_ep_c) > int(max_ep_plan):
+                        continue
+                    if freq_filter and candidate.get("publishing_frequency") and candidate["publishing_frequency"].lower() != str(freq_filter).lower():
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' (frequency {candidate.get('publishing_frequency')} != {freq_filter}).", url=target_url)
                         continue
 
                     total_processed += 1

@@ -121,12 +121,23 @@ export default function PodcastResearchPage() {
                     onChange={() => toggleSelect(r.lead_id)}
                   />
                 </td>
-                <td className="px-4 py-3 font-medium text-white">{r.podcast_name}</td>
+                <td className="px-4 py-3 font-medium text-white">
+                  <div>{r.podcast_name}</div>
+                  {(r.podcast_category || r.subscribers || r.total_episodes) && (
+                    <div className="text-[11px] text-slate-400 font-normal">
+                      {[r.podcast_category, r.subscribers ? `${r.subscribers} subs` : null, r.total_episodes ? `${r.total_episodes} eps` : null, r.publishing_frequency].filter(Boolean).join(" · ")}
+                    </div>
+                  )}
+                </td>
                 <td className="px-4 py-3 text-slate-300 max-w-xs truncate">{r.episode_title || "—"}</td>
                 <td className="px-4 py-3">
                   {r.linkedin_post_url ? (
                     <a href={r.linkedin_post_url} target="_blank" rel="noreferrer" className="text-cyan-400 underline">
                       View Post
+                    </a>
+                  ) : r.host_linkedin_url ? (
+                    <a href={r.host_linkedin_url} target="_blank" rel="noreferrer" className="text-sky-400 underline">
+                      Host LinkedIn
                     </a>
                   ) : "—"}
                 </td>
@@ -138,7 +149,7 @@ export default function PodcastResearchPage() {
                   ) : "—"}
                 </td>
                 <td className="px-4 py-3 text-slate-200">{r.host_full_name || "—"}</td>
-                <td className="px-4 py-3 font-semibold text-white">{r.video_quality_score ?? "—"}</td>
+                <td className="px-4 py-3 font-semibold text-white">{r.lead_score ?? r.video_quality_score ?? "—"}</td>
                 <td className="px-4 py-3"><StatusBadge status={r.qualification_status} /></td>
                 <td className="px-4 py-3 text-slate-400">
                   {r.research_date ? new Date(r.research_date).toLocaleDateString() : "—"}

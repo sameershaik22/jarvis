@@ -102,28 +102,32 @@ async def test_continuous_streaming_concurrent_tasks_manual_stop_and_exports(asy
 
     async def fake_yt_search(query: str, max_results: int = 16, sort_by: str = "relevance"):
         await asyncio.sleep(0.05)
+        re_hosts = ["David Sterling", "Robert Hayes", "Michael Brooks", "Daniel Reed", "Andrew Cole"]
+        ai_hosts = ["Elena Rostova", "Hannah Lin", "Sophia Patel", "Rachel Kim", "Claire Bennett"]
         if "ai" in query.lower():
             cycle_counter["ai"] += 1
             idx = cycle_counter["ai"]
+            h_name = ai_hosts[(idx - 1) % len(ai_hosts)].title()
             return [
                 {
-                    "title": f"AI Builders Podcast Episode {idx} hosted by Elena Rostova (elena{idx}@aidev.example)",
+                    "title": f"AI Builders Podcast {idx} Episode hosted by {h_name} (elena{idx}@aidev.example)",
                     "video_url": f"https://www.youtube.com/watch?v=ai_vid_{idx}",
                     "channel_name": f"AI Builders Podcast {idx}",
                     "channel_url": f"https://www.youtube.com/@aibuilders{idx}",
-                    "description": f"Hosted by Elena Rostova at Apex AI Labs. Podcast interview #{idx}.",
+                    "description": f"Hosted by {h_name} at Apex AI Labs {idx}. Podcast interview #{idx}.",
                     "is_channel": False,
                 }
             ]
         cycle_counter["re"] += 1
         idx = cycle_counter["re"]
+        h_name = re_hosts[(idx - 1) % len(re_hosts)]
         return [
             {
-                "title": f"US Commercial Property Podcast Ep {idx} hosted by David Sterling (david{idx}@sterlingcre.example)",
+                "title": f"US Commercial Property Podcast {idx} Ep hosted by {h_name} (david{idx}@sterlingcre.example)",
                 "video_url": f"https://www.youtube.com/watch?v=re_vid_{idx}",
                 "channel_name": f"US Commercial Property Podcast {idx}",
                 "channel_url": f"https://www.youtube.com/@uscre{idx}",
-                "description": f"Hosted by David Sterling, Founder at Sterling Capital Partners. Real estate podcast #{idx}.",
+                "description": f"Hosted by {h_name}, Founder at Sterling Capital Partners {idx}. Real estate podcast #{idx}.",
                 "is_channel": False,
             }
         ]
@@ -131,7 +135,7 @@ async def test_continuous_streaming_concurrent_tasks_manual_stop_and_exports(asy
     async def fake_itunes(query: str, max_results: int = 12, country: str = "US", offset: int = 0):
         return []
 
-    async def fake_tavily(query: str, max_results: int = 5, include_domains=None, exclude_domains=None):
+    async def fake_tavily(query: str, max_results: int = 5, include_domains=None, exclude_domains=None, **kwargs):
         return []
 
     with (
@@ -397,3 +401,186 @@ async def test_active_filter_skips_old_shows_and_exports_metrics(async_client):
             assert ws.cell(row=2, column=vid_idx).hyperlink is not None
         finally:
             await async_client.post(f"/api/v1/agent/stop?task_id={t_id}")
+
+
+@pytest.mark.asyncio
+async def test_prompt_analyzer_and_publishing_metrics():
+    """Verify prompt filter parsing (topic, region, active window, launch stage, subscribers) & multi-episode metrics."""
+    from datetime import datetime, timedelta, timezone
+    from app.services.ai_planner import analyze_prompt_deterministically
+    from app.services.page_extractor import compute_publishing_metrics
+
+    plan = analyze_prompt_deterministically(
+        "Find newly launched B2B SaaS podcasts in UK uploaded in the last 14 days with 5k+ subscribers weekly episodes and founder business emails"
+    )
+    assert "SaaS" in plan["topic"]
+    assert plan["country_code"] == "GB"
+    assert plan["active_within_days"] == 14
+    assert plan["launch_stage"] == "newly_launched"
+    assert plan["min_subscribers"] == 5000
+    assert plan["publishing_frequency"] == "Weekly"
+    assert plan["podcast_category"] == "Technology & SaaS"
+    assert plan["require_email"] is True
+
+    now = datetime.now(timezone.utc)
+    weekly_dates = [now - timedelta(days=i * 7 + 2) for i in range(6)]
+    m_new = compute_publishing_metrics(weekly_dates, reported_total=6, is_partial_window=False)
+    assert m_new["total_episodes"] == 6
+    assert m_new["publishing_frequency"] == "Weekly"
+    assert m_new["launch_stage"] == "Newly Launched"
+    assert m_new["first_episode_date"] is not None
+    assert m_new["podcast_launch_date"] == m_new["first_episode_date"]
+
+    old_dates = [now - timedelta(days=i * 7 + 2) for i in range(30)]
+    m_est = compute_publishing_metrics(old_dates, reported_total=80, is_partial_window=True)
+    assert m_est["total_episodes"] == 80
+    assert m_est["launch_stage"] == "Established"
+
+
+@pytest.mark.asyncio
+async def test_lead_first_cloud_qualification_cross_source_dedup_and_full_export(async_client):
+    """Verify Cloud Mode qualifies rich leads without pixel frames, separates /in/ profiles from post URLs, deduplicates cross-source, and exports all Section E columns."""
+    from app.services.export_service import EXCEL_COLUMNS
+
+    db = SessionLocal()
+    try:
+        task = ResearchTask(
+            user_instruction="Find B2B SaaS podcasts with host emails",
+            search_keyword="B2B SaaS Podcast",
+            task_status="running",
+            progress=10,
+        )
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+
+        yt_candidate = {
+            "post_url": "https://www.youtube.com/watch?v=cloudsaaS101",
+            "post_caption": (
+                "Cloud Scale B2B SaaS Podcast Episode 18 hosted by Nathan Carter, CEO at ScaleOps HQ. "
+                "Website: https://scaleopshq.example LinkedIn: https://www.linkedin.com/in/nathancarter-ceo "
+                "Business inquiries: nathan@scaleopshq.example"
+            ),
+            "posting_account": "Cloud Scale SaaS Podcast",
+            "posting_account_url": "https://www.youtube.com/@CloudScaleSaaSPodcast",
+            "video_url": "https://www.youtube.com/watch?v=cloudsaaS101",
+            "has_video_element": True,
+            "published_label": "3 days ago",
+            "last_upload_label": "3 days ago",
+            "age_days": 3,
+            "subscriber_count": "18.5K",
+            "first_episode_date": "2026-09-01",
+            "podcast_launch_date": "2026-09-01",
+            "latest_episode_date": "2026-12-07",
+            "total_episodes": 14,
+            "publishing_frequency": "Weekly",
+            "launch_stage": "Newly Launched",
+            "podcast_category": "Technology & SaaS",
+            "contact_page": "https://scaleopshq.example/contact",
+            "keywords_matched": ["B2B SaaS Podcast", "podcast"],
+            "external_urls": [
+                "https://www.youtube.com/@CloudScaleSaaSPodcast",
+                "https://www.linkedin.com/in/nathancarter-ceo",
+                "https://scaleopshq.example",
+            ],
+            "comments": [],
+            "youtube_channel_url": "https://www.youtube.com/@CloudScaleSaaSPodcast",
+            "podcast_name": "Cloud Scale SaaS Podcast",
+            "episode_title": "Cloud Scale B2B SaaS Podcast Episode 18",
+        }
+
+        res1 = await workflow_manager.process_single_post(
+            db=db,
+            task_id=task.id,
+            post_data=yt_candidate,
+            quality_threshold=65,
+            frame_paths=[],  # Cloud mode: zero local frames!
+            video_meta={"found": True},
+            allow_live_browser=False,
+            agency_id="default",
+            keyword="B2B SaaS Podcast",
+        )
+        # Lead-first qualification: must qualify rich niche podcast with host + LinkedIn + email without pixel frames!
+        assert res1["status"] == "Qualified"
+        assert res1["host_name"] == "Nathan Carter"
+        assert res1["email"] == "nathan@scaleopshq.example"
+
+        # Same podcast discovered via LinkedIn profile/post -> deduplicates in DB to same canonical LinkedinPost
+        li_dup_candidate = {
+            "post_url": "https://www.linkedin.com/in/nathancarter-ceo",
+            "post_caption": "Nathan Carter hosting Cloud Scale SaaS Podcast on B2B SaaS growth.",
+            "posting_account": "Nathan Carter",
+            "posting_account_url": "https://www.linkedin.com/in/nathancarter-ceo",
+            "host_linkedin_url": "https://www.linkedin.com/in/nathancarter-ceo",
+            "video_url": None,
+            "has_video_element": True,
+            "published_label": "4d",
+            "age_days": 4,
+            "keywords_matched": ["B2B SaaS Podcast", "podcast"],
+            "external_urls": ["https://www.linkedin.com/in/nathancarter-ceo"],
+            "comments": [],
+            "youtube_channel_url": "https://www.youtube.com/@CloudScaleSaaSPodcast",
+            "podcast_name": "Cloud Scale SaaS Podcast",
+        }
+        res_dup = await workflow_manager.process_single_post(
+            db=db,
+            task_id=task.id,
+            post_data=li_dup_candidate,
+            quality_threshold=65,
+            frame_paths=[],
+            video_meta={"found": True},
+            allow_live_browser=False,
+            agency_id="default",
+            keyword="B2B SaaS Podcast",
+        )
+        assert res_dup["post_id"] == res1["post_id"]
+
+        leads = query_research_leads(db, research_task_id=task.id, agency_id="default")
+        assert len(leads) == 1
+        row = leads[0]
+        assert row["podcast_launch_date"] == "2026-09-01"
+        assert row["first_episode_date"] == "2026-09-01"
+        assert row["latest_episode_date"] == "2026-12-07"
+        assert row["total_episodes"] == 14
+        assert row["publishing_frequency"] == "Weekly"
+        assert row["podcast_category"] == "Technology & SaaS"
+        assert row["contact_page"] == "https://scaleopshq.example/contact"
+        assert row["production_opportunity"] in ("High", "Medium")
+        assert row["lead_score"] is not None and row["lead_score"] >= 75
+        assert row["linkedin_post_url"] is None  # /in/ profile URL must NOT leak into linkedin_post_url!
+        assert row["host_linkedin_url"] == "https://www.linkedin.com/in/nathancarter-ceo"
+        assert row["research_source_urls"] is not None and "youtube.com" in row["research_source_urls"]
+    finally:
+        t_id_saved = task.id
+        db.close()
+
+    xlsx_resp = await async_client.get(f"/api/v1/export/excel?research_task_id={t_id_saved}")
+    assert xlsx_resp.status_code == 200
+    wb = load_workbook(BytesIO(xlsx_resp.content))
+    ws = wb["All Leads"]
+    headers = [ws.cell(row=1, column=i + 1).value for i in range(len(EXCEL_COLUMNS))]
+    for req_col in (
+        "Podcast Name",
+        "Podcast Launch Date",
+        "First Episode Date",
+        "Latest Episode Date",
+        "Total Episodes",
+        "Publishing Frequency",
+        "Podcast Category",
+        "Host Full Name",
+        "Host LinkedIn URL",
+        "Host Company",
+        "Company Website",
+        "Company LinkedIn URL",
+        "LinkedIn Post URL",
+        "Business Email",
+        "Contact Page",
+        "YouTube Channel URL",
+        "Production Opportunity",
+        "Lead Score",
+        "Confidence Score",
+        "Research Source URLs",
+    ):
+        assert req_col in headers, f"Missing column {req_col}"
+    assert ws.cell(row=2, column=headers.index("Lead Score") + 1).value >= 75
+    assert ws.cell(row=2, column=headers.index("Podcast Category") + 1).value == "Technology & SaaS"

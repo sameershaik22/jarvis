@@ -14,6 +14,7 @@ from app.services.page_extractor import (
     canonicalize_url,
     extract_emails_from_text,
     extract_phones_from_text,
+    fetch_youtube_video_details,
     is_safe_company_website,
     parse_youtube_about_from_html,
 )
@@ -140,6 +141,7 @@ async def discover_host_contacts(
     """Module 7: Host Contact Discovery following strict Priority 1 -> 2 -> 3."""
     discovered: list[DiscoveredContact] = []
     seen_emails: set[str] = set()
+    resolved_contact_page: str | None = canonicalize_url(post_data.get("contact_page")) if post_data.get("contact_page") else None
 
     # Priority 1: LinkedIn post description, comments, and public links
     post_text = (post_data.get("post_caption") or "") + "\n" + "\n".join(post_data.get("comments") or [])
@@ -154,7 +156,7 @@ async def discover_host_contacts(
                 email_category=cat,
                 phone=post_phones[0] if post_phones else None,
                 official_website=official_website,
-                contact_page=None,
+                contact_page=resolved_contact_page,
                 source_type="LinkedIn Post",
                 source_url=post_data.get("post_url"),
                 discovery_method="linkedin_post_caption_or_comments",
@@ -163,6 +165,28 @@ async def discover_host_contacts(
                 notes="Extracted directly from LinkedIn post caption or comments.",
             )
         )
+
+    # Check pre-extracted RSS / channel emails from post_data
+    for email in post_data.get("rss_emails") or []:
+        if email and email not in seen_emails:
+            seen_emails.add(email)
+            cat = categorize_email(email, host_name, "Podcast RSS")
+            discovered.append(
+                DiscoveredContact(
+                    email=email,
+                    email_category=cat,
+                    phone=post_phones[0] if post_phones else None,
+                    official_website=official_website or post_data.get("official_website"),
+                    contact_page=None,
+                    source_type="Podcast RSS",
+                    source_url=post_data.get("post_url"),
+                    discovery_method="podcast_rss_feed_metadata",
+                    verification_status="Partially Verified",
+                    confidence_score=80,
+                    notes="Extracted from public podcast RSS feed / channel metadata.",
+                    discovered_host=post_data.get("rss_host_name"),
+                )
+            )
 
     # Check host LinkedIn contact overlay / public profile text if browser active
     if allow_live_browser and browser is not None and host_linkedin_url and not discovered:
@@ -243,9 +267,49 @@ async def discover_host_contacts(
                         )
                     )
 
-    # Check official company website /contact page if still no email
-    if not discovered and official_website and is_safe_company_website(official_website) and get_settings().environment != "test":
-        for candidate_url in [official_website, urljoin(official_website.rstrip("/") + "/", "contact")]:
+    # Priority 2b: Full YouTube episode Watch description (show notes often contain host direct/booking emails & websites)
+    vid_url = post_data.get("video_url") or (
+        post_data.get("post_url") if (post_data.get("post_url") and "watch?v=" in str(post_data.get("post_url"))) else None
+    )
+    if not discovered and vid_url and get_settings().environment != "test":
+        v_det = await fetch_youtube_video_details(vid_url)
+        discovered_host = v_det.get("host_candidate")
+        if v_det.get("websites") and not official_website:
+            official_website = v_det["websites"][0]
+        for email in v_det.get("emails") or []:
+            if email not in seen_emails:
+                seen_emails.add(email)
+                cat = categorize_email(email, host_name or discovered_host, "YouTube About")
+                discovered.append(
+                    DiscoveredContact(
+                        email=email,
+                        email_category=cat,
+                        phone=None,
+                        official_website=official_website,
+                        contact_page=None,
+                        source_type="YouTube Episode",
+                        source_url=vid_url,
+                        discovery_method="youtube_watch_description",
+                        verification_status="Partially Verified",
+                        confidence_score=78,
+                        notes="Discovered in full YouTube episode description show notes.",
+                        discovered_host=discovered_host,
+                    )
+                )
+
+    # Check official company website /, /contact, /contact-us, /about
+    if not official_website and post_data.get("official_website") and is_safe_company_website(post_data.get("official_website")):
+        official_website = post_data["official_website"]
+
+    if official_website and is_safe_company_website(official_website) and get_settings().environment != "test":
+        base_web = official_website.rstrip("/") + "/"
+        candidate_pages = [
+            urljoin(base_web, "contact"),
+            urljoin(base_web, "contact-us"),
+            official_website,
+            urljoin(base_web, "about"),
+        ]
+        for candidate_url in candidate_pages:
             if not is_safe_company_website(candidate_url):
                 continue
             txt = None
@@ -265,9 +329,11 @@ async def discover_host_contacts(
                     txt = None
 
             if txt:
+                if "contact" in candidate_url.lower() and not resolved_contact_page:
+                    resolved_contact_page = canonicalize_url(candidate_url)
                 emails = extract_emails_from_text(txt)
                 phones = extract_phones_from_text(txt)
-                if emails:
+                if emails and not discovered:
                     for email in emails[:2]:
                         if email not in seen_emails:
                             seen_emails.add(email)
@@ -278,7 +344,7 @@ async def discover_host_contacts(
                                     email_category=cat,
                                     phone=phones[0] if phones else None,
                                     official_website=official_website,
-                                    contact_page=canonicalize_url(candidate_url),
+                                    contact_page=resolved_contact_page or canonicalize_url(candidate_url),
                                     source_type="Official Website",
                                     source_url=canonicalize_url(candidate_url),
                                     discovery_method="company_website_contact_page",
@@ -288,6 +354,15 @@ async def discover_host_contacts(
                                 )
                             )
                     break
+                if resolved_contact_page and discovered:
+                    break
+
+        if resolved_contact_page:
+            for d in discovered:
+                if not d.contact_page:
+                    d.contact_page = resolved_contact_page
+                if not d.official_website:
+                    d.official_website = official_website
 
     # Check Tavily public web search for host/podcast contact or website
     if not discovered and host_name:
@@ -373,7 +448,7 @@ async def discover_host_contacts(
                     email_category="host_direct_business",
                     phone=None,
                     official_website=official_website,
-                    contact_page=None,
+                    contact_page=resolved_contact_page,
                     source_type="Apollo",
                     source_url=apollo_match.get("linkedin_url") or host_linkedin_url or "https://app.apollo.io",
                     discovery_method="apollo_people_match_fallback",
@@ -391,7 +466,7 @@ async def discover_host_contacts(
                 email_category="unknown",
                 phone=post_phones[0] if post_phones else None,
                 official_website=official_website,
-                contact_page=None,
+                contact_page=resolved_contact_page,
                 source_type="LinkedIn Post",
                 source_url=youtube_channel_url or host_linkedin_url or post_data.get("post_url"),
                 discovery_method="multi_source_search_exhausted",

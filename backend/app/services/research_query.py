@@ -13,6 +13,7 @@ from app.db.models import (
     PersonCompanyRole,
     Podcast,
     QualityAssessment,
+    ResearchEvidence,
     ResearchTask,
     ResearchTaskLead,
 )
@@ -68,6 +69,7 @@ def _build_lead_dict(
     search_keyword: str | None = None,
     lead_stage: str | None = None,
     override_task_id: int | None = None,
+    evidence_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     source_type = None
     source_url = None
@@ -101,10 +103,15 @@ def _build_lead_dict(
         notes_parts.append(contact.research_notes)
 
     raw_post_url = post.post_url if post else None
-    is_real_linkedin = bool(raw_post_url and "linkedin.com" in raw_post_url.lower())
+    is_li_profile_post = bool(raw_post_url and "linkedin.com/in/" in raw_post_url.lower())
+    is_real_linkedin = bool(
+        raw_post_url
+        and "linkedin.com" in raw_post_url.lower()
+        and not is_li_profile_post
+    )
     is_youtube = bool(raw_post_url and ("youtube.com" in raw_post_url.lower() or "youtu.be" in raw_post_url.lower()))
 
-    # Keep LinkedIn post URLs separate from YouTube video and channel URLs
+    # Keep LinkedIn post URLs strictly separate from /in/ profile URLs and YouTube URLs
     clean_linkedin_url = raw_post_url if is_real_linkedin else None
     clean_original_podcast_url = (
         (podcast.original_podcast_url if podcast and podcast.original_podcast_url else None)
@@ -200,6 +207,7 @@ def _build_lead_dict(
     for cand_li in [
         clean_linkedin_url,
         host.linkedin_url if (host and valid_host_name) else None,
+        (raw_post_url if is_li_profile_post else None),
         company.linkedin_url if company else None,
         *(raw_meta.get("linkedin_urls") or []),
     ]:
@@ -208,6 +216,66 @@ def _build_lead_dict(
             if norm_li not in li_links_list:
                 li_links_list.append(norm_li)
     linkedin_links_str = " | ".join(li_links_list) if li_links_list else None
+
+    effective_host_li = (
+        (host.linkedin_url if (host and valid_host_name and host.linkedin_url) else None)
+        or (raw_post_url if is_li_profile_post else None)
+    )
+    effective_website = company.website if (company and company.website) else (contact.official_website if contact else None)
+    effective_contact_page = (contact.contact_page if (contact and contact.contact_page) else None) or raw_meta.get("contact_page")
+    effective_latest_ep_date = raw_meta.get("latest_episode_date") or (
+        last_upload_dt.strftime("%Y-%m-%d") if last_upload_dt else None
+    )
+
+    lead_score_val = raw_meta.get("lead_score")
+    prod_opp_val = raw_meta.get("production_opportunity")
+    if lead_score_val is None or prod_opp_val is None:
+        from app.services.video_quality import evaluate_lead_quality_and_opportunity
+        is_pod_flag = not (qa and qa.qualification_status == "Rejected")
+        is_rel_flag = bool(not qa or qa.content_relevance in ("Relevant", "Partially Relevant"))
+        calc_score, calc_opp = evaluate_lead_quality_and_opportunity(
+            is_podcast=is_pod_flag,
+            is_topic_match=is_rel_flag,
+            has_youtube_or_rss=bool((podcast and podcast.youtube_channel_url) or clean_original_podcast_url),
+            subscriber_count=subscribers,
+            total_episodes=raw_meta.get("total_episodes"),
+            publishing_frequency=raw_meta.get("publishing_frequency"),
+            podcast_category=raw_meta.get("podcast_category"),
+            launch_stage=raw_meta.get("launch_stage"),
+            host_name=valid_host_name,
+            host_linkedin_url=effective_host_li,
+            company_name=clean_company,
+            company_website=effective_website,
+            company_linkedin_url=company.linkedin_url if company else None,
+            business_email=contact.email if contact else None,
+            email_category=contact.email_category if (contact and contact.email) else None,
+            contact_page=effective_contact_page,
+            video_quality=qa.video_quality if qa else None,
+            lighting=qa.lighting if qa else None,
+        )
+        if lead_score_val is None:
+            lead_score_val = calc_score
+        if prod_opp_val is None:
+            prod_opp_val = calc_opp
+
+    src_urls_list: list[str] = []
+    for cand_s in [
+        *(evidence_urls or []),
+        raw_post_url,
+        podcast.youtube_channel_url if podcast else None,
+        clean_original_podcast_url,
+        effective_host_li,
+        company.linkedin_url if company else None,
+        effective_website,
+        effective_contact_page,
+        source_url,
+        *(cs.source_url for cs in (contact.sources if contact and contact.sources else []) if cs.source_url),
+    ]:
+        if cand_s and isinstance(cand_s, str) and cand_s.strip().startswith(("http://", "https://")):
+            cs_clean = cand_s.strip()
+            if cs_clean not in src_urls_list:
+                src_urls_list.append(cs_clean)
+    research_source_urls_str = " | ".join(src_urls_list[:12]) if src_urls_list else None
 
     return {
         "lead_id": lead_id,
@@ -228,6 +296,12 @@ def _build_lead_dict(
             else (post.published_label if post else None)
         ),
         "last_upload": last_upload_str,
+        "podcast_launch_date": raw_meta.get("podcast_launch_date"),
+        "first_episode_date": raw_meta.get("first_episode_date"),
+        "latest_episode_date": effective_latest_ep_date,
+        "total_episodes": raw_meta.get("total_episodes"),
+        "publishing_frequency": raw_meta.get("publishing_frequency"),
+        "podcast_category": raw_meta.get("podcast_category"),
         "subscribers": subscribers,
         "video_link": video_link,
         "linkedin_links": linkedin_links_str,
@@ -236,16 +310,17 @@ def _build_lead_dict(
         "original_podcast_url": clean_original_podcast_url,
         "host_full_name": valid_host_name,
         "host_designation": host.designation if (host and valid_host_name) else None,
-        "host_linkedin_url": host.linkedin_url if (host and valid_host_name) else None,
+        "host_linkedin_url": effective_host_li,
         "host_company": clean_company,
         "company_linkedin_url": company.linkedin_url if company else None,
-        "company_website": company.website if company else (contact.official_website if contact else None),
+        "company_website": effective_website,
         "company_location": company.location if company else None,
         "business_email": contact.email if contact else None,
         "email_category": contact.email_category if contact and contact.email else None,
         "phone": contact.phone if contact else None,
         "contact_source": source_type,
         "contact_source_url": source_url,
+        "contact_page": effective_contact_page,
         "video_quality_score": qa.video_score if qa else None,
         "video_quality": qa.video_quality if qa else None,
         "audio_quality": qa.audio_quality if qa else None,
@@ -256,6 +331,9 @@ def _build_lead_dict(
         "identity_verification_status": id_status,
         "contact_verification_status": contact_status,
         "confidence_score": confidence,
+        "production_opportunity": prod_opp_val,
+        "lead_score": lead_score_val,
+        "research_source_urls": research_source_urls_str,
         "manual_review_required": manual_review or (not valid_host_name),
         "research_date": research_dt,
         "discovered_at": research_dt.isoformat() if hasattr(research_dt, "isoformat") else (str(research_dt) if research_dt else None),
@@ -338,6 +416,19 @@ def query_research_leads(
     except Exception:
         pass
 
+    evidence_map: dict[tuple[str, int], list[str]] = {}
+    try:
+        ev_rows = (
+            db.query(ResearchEvidence.entity_type, ResearchEvidence.entity_id, ResearchEvidence.source_url)
+            .filter(ResearchEvidence.agency_id == agency_id)
+            .all()
+        )
+        for et, eid, su in ev_rows:
+            if su:
+                evidence_map.setdefault((et, eid), []).append(su)
+    except Exception:
+        pass
+
     import re
 
     for post in posts:
@@ -358,6 +449,17 @@ def query_research_leads(
             with_email = [c for c in host.contacts if c.email]
             contact = with_email[0] if with_email else host.contacts[0]
 
+        ev_list: list[str] = []
+        ev_list.extend(evidence_map.get(("linkedin_post", post.id), []))
+        if podcast:
+            ev_list.extend(evidence_map.get(("podcast", podcast.id), []))
+        if host:
+            ev_list.extend(evidence_map.get(("person", host.id), []))
+        if comp:
+            ev_list.extend(evidence_map.get(("company", comp.id), []))
+        if contact:
+            ev_list.extend(evidence_map.get(("contact", contact.id), []))
+
         lk_obj = task_link_map.get(post.id)
         eff_tid = research_task_id if (research_task_id is not None and lk_obj is not None) else (lk_obj.research_task_id if lk_obj else post.research_task_id)
         lead = _build_lead_dict(
@@ -370,6 +472,7 @@ def query_research_leads(
             search_keyword=task_map.get(eff_tid) if eff_tid else None,
             lead_stage=lk_obj.lead_stage if lk_obj else None,
             override_task_id=eff_tid,
+            evidence_urls=ev_list,
         )
         if filter_incomplete:
             has_host = bool(lead.get("host_full_name"))

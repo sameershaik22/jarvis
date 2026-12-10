@@ -23,6 +23,8 @@ class VideoAssessmentResult:
     assessment_notes: str
     frame_paths: list[str]
     audio_inspected: bool
+    is_podcast: bool = True
+    is_topic_match: bool = True
 
 
 def _analyze_frame_metrics(frame_paths: list[str]) -> dict[str, Any]:
@@ -235,5 +237,92 @@ async def assess_podcast_video(
         assessment_notes=notes,
         frame_paths=frame_paths,
         audio_inspected=bool(audio_accessible),
+        is_podcast=bool(is_podcast),
+        is_topic_match=bool(is_topic_match),
     )
+
+
+def evaluate_lead_quality_and_opportunity(
+    *,
+    is_podcast: bool,
+    is_topic_match: bool,
+    has_youtube_or_rss: bool,
+    subscriber_count: str | None,
+    total_episodes: int | None,
+    publishing_frequency: str | None,
+    podcast_category: str | None,
+    launch_stage: str | None,
+    host_name: str | None,
+    host_linkedin_url: str | None,
+    company_name: str | None,
+    company_website: str | None,
+    company_linkedin_url: str | None,
+    business_email: str | None,
+    email_category: str | None,
+    contact_page: str | None,
+    video_quality: str | None = None,
+    lighting: str | None = None,
+    active_age_days: int | None = None,
+) -> tuple[int, str]:
+    """Compute lead-finding value score (0-100) and production opportunity ('High'|'Medium'|'Low').
+
+    Prioritizes actual business lead utility (host identity, LinkedIn profiles, company website,
+    verified/direct business email, subscriber scale, and publishing consistency) rather than
+    penalizing cloud runs for missing local video frames.
+    """
+    if not is_podcast:
+        return 10, "Low"
+
+    score = 10
+    if is_topic_match:
+        score += 15
+    if active_age_days is None or active_age_days <= 31:
+        score += 5
+
+    # Podcast profile & scale completeness (up to +20)
+    if has_youtube_or_rss:
+        score += 6
+    if subscriber_count:
+        score += 6
+    if podcast_category:
+        score += 4
+    if total_episodes or publishing_frequency:
+        score += 4
+
+    # Host & Business Profile completeness (up to +30)
+    if host_name:
+        score += 15
+    if host_linkedin_url:
+        score += 7
+    if company_name:
+        score += 4
+    if company_website or company_linkedin_url:
+        score += 4
+
+    # Contact Reachability (up to +20)
+    if business_email:
+        if email_category in ("host_direct_business", "podcast_business"):
+            score += 20
+        elif email_category in ("company_contact", "unknown", None):
+            score += 14
+        else:
+            score += 9
+    elif contact_page:
+        score += 6
+
+    lead_score = max(0, min(100, score))
+
+    # Production opportunity: podcasts with strong topic/host/audience or active publishing
+    # that lack high-end studio video OR are scaling (newly launched / consistent episodes)
+    lacks_studio_video = (video_quality in (None, "Low", "Medium")) or (lighting in (None, "Unknown", "Poor"))
+    is_active_growth = launch_stage in ("Newly Launched", "Established", "Active") or (publishing_frequency in ("Weekly", "Bi-Weekly", "Daily / Multi-Weekly"))
+
+    if is_topic_match and lead_score >= 55 and (lacks_studio_video or is_active_growth):
+        opportunity = "High"
+    elif lead_score >= 38:
+        opportunity = "Medium"
+    else:
+        opportunity = "Low"
+
+    return lead_score, opportunity
 

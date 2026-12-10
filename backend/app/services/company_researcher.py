@@ -63,16 +63,44 @@ async def research_host_company(
     if resolved_host_linkedin:
         evidence_urls.append(resolved_host_linkedin)
 
-    # Step 1: If no host LinkedIn URL, query Tavily for exact host LinkedIn
+    # Step 1: If no host LinkedIn URL, query Tavily/Serper for exact host LinkedIn + extract role/company from snippet
     if host_name and not resolved_host_linkedin:
-        t_res = await search_tavily(f"{host_name} {company_name or 'podcast'} LinkedIn", max_results=3)
+        t_res = await search_tavily(f'"{host_name}" {company_name or "podcast"} site:linkedin.com/in', max_results=3)
+        if not t_res:
+            t_res = await search_tavily(f"{host_name} {company_name or 'podcast'} LinkedIn", max_results=3)
         for r in t_res:
             u = r.get("url", "")
             if "linkedin.com/in/" in u:
                 resolved_host_linkedin = canonicalize_url(u)
                 if resolved_host_linkedin:
                     evidence_urls.append(resolved_host_linkedin)
-                    notes_parts.append(f"Located host LinkedIn via Tavily search: {resolved_host_linkedin}")
+                    notes_parts.append(f"Located host LinkedIn via search: {resolved_host_linkedin}")
+                    title_txt = r.get("title") or ""
+                    # e.g. 'Elena Brooks - Founder & CEO at ScaleGrid | LinkedIn'
+                    m_role = re.search(
+                        r"[-–—|]\s*([^|–—]{3,80}?)\s+(?:at|@)\s+([^|–—]{2,60}?)(?:\s*[|–—]\s*LinkedIn|$)",
+                        title_txt,
+                        re.IGNORECASE,
+                    )
+                    if m_role:
+                        if not designation:
+                            designation = m_role.group(1).strip(" .,-")
+                        if not company_name:
+                            cand_c = m_role.group(2).strip(" .,-")
+                            if cand_c and "linkedin" not in cand_c.lower():
+                                company_name = cand_c
+                    break
+
+    # Step 1b (Cloud & Browser): Locate company LinkedIn URL if company known without company_linkedin_url
+    if company_name and not company_linkedin_url:
+        t_comp_li = await search_tavily(f'"{company_name}" site:linkedin.com/company', max_results=2)
+        for r in t_comp_li:
+            u = r.get("url", "")
+            if "linkedin.com/company/" in u:
+                company_linkedin_url = canonicalize_url(u)
+                if company_linkedin_url:
+                    evidence_urls.append(company_linkedin_url)
+                    notes_parts.append(f"Located company LinkedIn: {company_linkedin_url}")
                     break
 
     if allow_live_browser and browser is not None and getattr(browser, "is_active", False) and host_name:
@@ -139,27 +167,27 @@ async def research_host_company(
                     company_location = loc_match.group(1).strip()
                 notes_parts.append("Inspected host company LinkedIn page (Employees/About scope limited to host verification).")
 
-        # Step 4: Search for official website if company known without website
-        if company_name and not official_website:
-            t_res = await search_tavily(f"{company_name} real estate official website", max_results=3)
-            for m in t_res:
-                u = m.get("url", "")
-                if is_safe_company_website(u):
-                    official_website = u
-                    evidence_urls.append(official_website)
-                    notes_parts.append(f"Located company website via Tavily search: {official_website}")
-                    break
+    # Step 4 (Works in BOTH Cloud Mode & Browser Mode): Search for official website if company known without website
+    if company_name and not official_website:
+        t_res = await search_tavily(f'"{company_name}" official website', max_results=3)
+        for m in t_res:
+            u = m.get("url", "")
+            if is_safe_company_website(u):
+                official_website = canonicalize_url(u) or u
+                evidence_urls.append(official_website)
+                notes_parts.append(f"Located company website via web search: {official_website}")
+                break
 
-            if not official_website:
-                g_res = await browser.open_url(build_google_search_url(f'"{company_name}" real estate official website'), screenshot_label="company_web_search")
-                if g_res.success and (not g_res.gate or not g_res.gate.restricted):
-                    g_matches = parse_google_results_from_html(await browser.get_html())
-                    for m in g_matches:
-                        if is_safe_company_website(m.get("url")):
-                            official_website = m["url"]
-                            evidence_urls.append(official_website)
-                            notes_parts.append(f"Located company website via Google search: {official_website}")
-                            break
+        if allow_live_browser and browser is not None and getattr(browser, "is_active", False) and not official_website:
+            g_res = await browser.open_url(build_google_search_url(f'"{company_name}" official website'), screenshot_label="company_web_search")
+            if g_res.success and (not g_res.gate or not g_res.gate.restricted):
+                g_matches = parse_google_results_from_html(await browser.get_html())
+                for m in g_matches:
+                    if is_safe_company_website(m.get("url")):
+                        official_website = canonicalize_url(m["url"]) or m["url"]
+                        evidence_urls.append(official_website)
+                        notes_parts.append(f"Located company website via Google search: {official_website}")
+                        break
 
     if resolved_host_linkedin and (company_linkedin_url or official_website) and company_name:
         rel_status = "Verified"

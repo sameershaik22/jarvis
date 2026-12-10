@@ -42,11 +42,23 @@ interface LeadItem {
   linkedin_post_url?: string | null;
   host_linkedin_url?: string | null;
   company_linkedin_url?: string | null;
+  company_website?: string | null;
+  contact_page?: string | null;
   original_podcast_url?: string | null;
   video_link?: string | null;
   linkedin_links?: string | null;
   last_upload?: string | null;
+  podcast_launch_date?: string | null;
+  first_episode_date?: string | null;
+  latest_episode_date?: string | null;
+  total_episodes?: number | null;
+  publishing_frequency?: string | null;
+  podcast_category?: string | null;
   subscribers?: string | null;
+  production_opportunity?: string | null;
+  lead_score?: number | null;
+  confidence_score?: number | null;
+  research_source_urls?: string | null;
   research_date?: string | null;
   discovered_at?: string | null;
   discovered_time?: string | null;
@@ -900,23 +912,38 @@ export default function AgentWorkspacePage() {
                   );
                   return (
                   <tr key={r.lead_id} className="hover:bg-slate-800/40 transition-colors">
-                    <td className="px-4 py-3 font-medium text-white max-w-[240px]">
+                    <td className="px-4 py-3 font-medium text-white max-w-[260px]">
                       <div className="truncate">{r.podcast_name}</div>
                       {r.episode_title && (
                         <div className="text-[11px] text-slate-400 truncate font-normal">
                           {r.episode_title}
                         </div>
                       )}
-                      {(r.subscribers || r.last_upload) && (
-                        <div className="flex flex-wrap items-center gap-1.5 mt-1 font-normal">
+                      {(r.podcast_category || r.subscribers || r.last_upload || r.total_episodes || r.publishing_frequency || r.podcast_launch_date) && (
+                        <div className="flex flex-wrap items-center gap-1 mt-1 font-normal">
+                          {r.podcast_category && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-950/60 text-violet-300 border border-violet-800/50">
+                              {r.podcast_category}
+                            </span>
+                          )}
                           {r.subscribers && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">
                               {r.subscribers} subs
                             </span>
                           )}
+                          {r.total_episodes !== null && r.total_episodes !== undefined && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-700">
+                              {r.total_episodes} eps{r.publishing_frequency ? ` · ${r.publishing_frequency}` : ""}
+                            </span>
+                          )}
                           {r.last_upload && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/50">
-                              Upload: {r.last_upload}
+                              Latest: {r.last_upload}
+                            </span>
+                          )}
+                          {r.podcast_launch_date && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800/60 text-slate-400 border border-slate-700/60">
+                              Launch: {r.podcast_launch_date}
                             </span>
                           )}
                         </div>
@@ -926,7 +953,31 @@ export default function AgentWorkspacePage() {
                       {r.host_full_name || pendingOrNotFound}
                     </td>
                     <td className="px-4 py-3 text-slate-300">
-                      {r.host_company || pendingOrNotFound}
+                      <div>{r.host_company || pendingOrNotFound}</div>
+                      {(r.company_website || r.contact_page) && (
+                        <div className="flex flex-wrap gap-2 mt-1 text-[10px]">
+                          {r.company_website && (
+                            <a
+                              href={r.company_website}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-cyan-400 hover:underline truncate max-w-[140px]"
+                            >
+                              Website
+                            </a>
+                          )}
+                          {r.contact_page && (
+                            <a
+                              href={r.contact_page}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-emerald-400 hover:underline"
+                            >
+                              Contact Page
+                            </a>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       {r.business_email ? (
@@ -938,11 +989,18 @@ export default function AgentWorkspacePage() {
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      <StatusBadge status={r.qualification_status || "Pending"} />
-                      {r.video_quality_score !== null && r.video_quality_score !== undefined && (
-                        <span className="ml-1.5 text-xs text-slate-400 font-mono">
-                          {r.video_quality_score}/100
-                        </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <StatusBadge status={r.qualification_status || "Pending"} />
+                        {(r.lead_score ?? r.video_quality_score) !== null && (r.lead_score ?? r.video_quality_score) !== undefined && (
+                          <span className="text-xs text-cyan-300 font-mono font-semibold" title="Composite Lead Score">
+                            {r.lead_score ?? r.video_quality_score}/100
+                          </span>
+                        )}
+                      </div>
+                      {r.production_opportunity && (
+                        <div className="mt-1 text-[10px] text-slate-400">
+                          Opp: <span className={r.production_opportunity === "High" ? "text-amber-300 font-semibold" : "text-slate-300"}>{r.production_opportunity}</span>
+                        </div>
                       )}
                     </td>
                     <td className="px-4 py-3">

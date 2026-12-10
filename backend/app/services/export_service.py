@@ -53,6 +53,16 @@ EXCEL_COLUMNS: list[tuple[str, str]] = [
     ("Subscribers", "subscribers"),
     ("Video Link", "video_link"),
     ("LinkedIn Links", "linkedin_links"),
+    ("Podcast Launch Date", "podcast_launch_date"),
+    ("First Episode Date", "first_episode_date"),
+    ("Latest Episode Date", "latest_episode_date"),
+    ("Total Episodes", "total_episodes"),
+    ("Publishing Frequency", "publishing_frequency"),
+    ("Podcast Category", "podcast_category"),
+    ("Contact Page", "contact_page"),
+    ("Production Opportunity", "production_opportunity"),
+    ("Lead Score", "lead_score"),
+    ("Research Source URLs", "research_source_urls"),
 ]
 
 URL_FIELDS = {
@@ -65,6 +75,8 @@ URL_FIELDS = {
     "contact_source_url",
     "video_link",
     "linkedin_links",
+    "contact_page",
+    "research_source_urls",
 }
 
 STATUS_FIELDS = {

@@ -76,6 +76,47 @@ def upsert_linkedin_post(
         .filter(LinkedinPost.agency_id == agency_id, LinkedinPost.post_url == post_url)
         .first()
     )
+    # Cross-source DB deduplication across YouTube, LinkedIn & RSS feeds for the same show
+    if not existing:
+        yt_ch = canonicalize_url(post_data.get("youtube_channel_url"))
+        if yt_ch and "youtube.com" in yt_ch.lower():
+            matched_pod = (
+                db.query(Podcast)
+                .filter(
+                    Podcast.agency_id == agency_id,
+                    Podcast.youtube_channel_url == yt_ch,
+                    Podcast.linkedin_post_id.isnot(None),
+                )
+                .first()
+            )
+            if matched_pod and matched_pod.linkedin_post_id:
+                existing = (
+                    db.query(LinkedinPost)
+                    .filter(LinkedinPost.id == matched_pod.linkedin_post_id)
+                    .first()
+                )
+        if not existing:
+            raw_pn = (post_data.get("podcast_name") or "").strip()
+            generic_p = {
+                "podcast", "podcasts", "podcast show", "real estate podcast",
+                "saas podcast", "tech podcast", "ai podcast", "general",
+            }
+            if raw_pn and len(raw_pn) >= 10 and raw_pn.lower() not in generic_p:
+                matched_pod = (
+                    db.query(Podcast)
+                    .filter(
+                        Podcast.agency_id == agency_id,
+                        func.lower(Podcast.podcast_name) == raw_pn.lower(),
+                        Podcast.linkedin_post_id.isnot(None),
+                    )
+                    .first()
+                )
+                if matched_pod and matched_pod.linkedin_post_id:
+                    existing = (
+                        db.query(LinkedinPost)
+                        .filter(LinkedinPost.id == matched_pod.linkedin_post_id)
+                        .first()
+                    )
 
     pub_at = post_data.get("last_upload_at") or post_data.get("published_at")
     pub_label = post_data.get("last_upload_label") or post_data.get("published_label")
@@ -83,6 +124,24 @@ def upsert_linkedin_post(
     li_urls = [canonicalize_url(u) or u for u in (post_data.get("linkedin_urls") or []) if u]
     if "linkedin.com" in post_url.lower() and post_url not in li_urls:
         li_urls.insert(0, post_url)
+    if post_data.get("host_linkedin_url"):
+        hl = canonicalize_url(post_data["host_linkedin_url"])
+        if hl and hl not in li_urls:
+            li_urls.append(hl)
+
+    RICH_META_KEYS = (
+        "first_episode_date",
+        "podcast_launch_date",
+        "latest_episode_date",
+        "total_episodes",
+        "publishing_frequency",
+        "consistency_score",
+        "launch_stage",
+        "podcast_category",
+        "production_opportunity",
+        "lead_score",
+        "contact_page",
+    )
 
     def _merge_meta(base_meta: dict[str, Any] | None) -> dict[str, Any]:
         merged = dict(base_meta or {})
@@ -100,6 +159,10 @@ def upsert_linkedin_post(
             merged["latest_video_url"] = post_data["video_url"]
         if post_data.get("duration_label"):
             merged["duration_label"] = post_data["duration_label"]
+        for rk in RICH_META_KEYS:
+            val = post_data.get(rk)
+            if val is not None and val != "":
+                merged[rk] = val
         existing_li = [u for u in (merged.get("linkedin_urls") or []) if u]
         for u in li_urls:
             if u not in existing_li:

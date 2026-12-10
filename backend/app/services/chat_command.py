@@ -130,11 +130,15 @@ async def handle_jarvis_command(db: Session, command: str, agency_id: str = "def
         db.commit()
         return {"reply": reply, "intent": "unrecognized", "action_taken": "noop"}
 
-    keyword = parsed.get("keyword")
+    prompt_plan = parsed.get("prompt_plan")
+    if not prompt_plan:
+        prompt_plan = await ai_planner.analyze_prompt_requirements(command)
+
+    keyword = parsed.get("keyword") or prompt_plan.get("topic")
     # If keyword fell back to default Real Estate Podcast but user didn't ask for real estate, dynamically extract topic
     if not keyword or (keyword.lower() in ("real estate podcast", "real estate", "podcast") and "real estate" not in command.lower()):
         from app.services.ai_planner import extract_keyword_from_text
-        extracted = extract_keyword_from_text(command)
+        extracted = prompt_plan.get("topic") or extract_keyword_from_text(command)
         if extracted and extracted.lower() not in ("podcast", "real estate podcast"):
             keyword = extracted
     if not keyword:
@@ -146,13 +150,15 @@ async def handle_jarvis_command(db: Session, command: str, agency_id: str = "def
         max_posts=max_posts,
         use_browser=True,
         agency_id=agency_id,
+        prompt_plan=prompt_plan,
     )
     from app.api.v1.agent import invalidate_agent_cache
     invalidate_agent_cache(agency_id)
+    plan_summary = prompt_plan.get("summary") or f"Topic='{task.search_keyword}'"
     reply = (
-        f"Started research task #{task.id} for '{task.search_keyword}'. "
-        f"I will navigate YouTube & LinkedIn for '{task.search_keyword}', evaluate video quality, locate original podcast channels, "
-        f"research podcast hosts and companies, and search LinkedIn -> YouTube About -> Apollo for verified business emails."
+        f"Started research task #{task.id} ({plan_summary}). "
+        f"Searching YouTube, LinkedIn & Podcast Directories for '{task.search_keyword}', "
+        f"identifying podcast hosts, companies, LinkedIn profiles, subscribers, episode history & verified business emails."
     )
     db.add(
         AgentMessage(
