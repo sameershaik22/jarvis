@@ -584,3 +584,110 @@ async def test_lead_first_cloud_qualification_cross_source_dedup_and_full_export
         assert req_col in headers, f"Missing column {req_col}"
     assert ws.cell(row=2, column=headers.index("Lead Score") + 1).value >= 75
     assert ws.cell(row=2, column=headers.index("Podcast Category") + 1).value == "Technology & SaaS"
+
+
+@pytest.mark.asyncio
+async def test_multi_country_and_subscriber_range_prompt_filtering(async_client):
+    """Verify ChatGPT/Claude-grade parsing & enforcement for prompts like 'podcast in us and uk under 30k to 50k subscripers'."""
+    from app.services.ai_planner import analyze_prompt_deterministically
+
+    plan = analyze_prompt_deterministically("podcast in us and uk under 30k to 50k subscripers")
+    assert plan["country_codes"] == ["US", "GB"]
+    assert plan["explicit_regions"] is True
+    assert plan["min_subscribers"] == 30000
+    assert plan["max_subscribers"] == 50000
+    assert plan["strict_subscriber_filter"] is True
+    assert any("US" in q or "UK" in q for q in plan["search_queries"])
+
+    plan2 = analyze_prompt_deterministically("saas poadcast 30 to 50k followers in india")
+    assert plan2["country_codes"] == ["IN"]
+    assert plan2["min_subscribers"] == 30000
+    assert plan2["max_subscribers"] == 50000
+    assert "SaaS" in plan2["topic"]
+
+    async def fake_yt_range(query: str, max_results: int = 16, sort_by: str = "relevance"):
+        return [
+            {
+                "title": "Tiny Micro Show Ep 1",
+                "video_url": "https://www.youtube.com/watch?v=micro12k",
+                "channel_name": "Tiny Micro Show",
+                "channel_url": "https://www.youtube.com/@TinyMicroShow",
+                "description": "Hosted by Mike Tiny. Email: mike@tinymicro.example",
+                "published_time": "3 days ago",
+                "age_days": 3,
+                "subscriber_count": "12K",
+                "is_channel": False,
+            },
+            {
+                "title": "Mega Viral Show Ep 200",
+                "video_url": "https://www.youtube.com/watch?v=mega12m",
+                "channel_name": "Mega Viral Podcast",
+                "channel_url": "https://www.youtube.com/@MegaViralPodcast",
+                "description": "Hosted by Sarah Mega. Email: sarah@megaviral.example",
+                "published_time": "2 days ago",
+                "age_days": 2,
+                "subscriber_count": "1.2M",
+                "is_channel": False,
+            },
+            {
+                "title": "Mumbai Local Business Podcast Ep 10",
+                "video_url": "https://www.youtube.com/watch?v=ind40k",
+                "channel_name": "Mumbai Business Show",
+                "channel_url": "https://www.youtube.com/@MumbaiBizShow",
+                "channel_country_code": "IN",
+                "description": "Hosted by Rohan Mehta. Email: rohan@mumbaibiz.example",
+                "published_time": "5 days ago",
+                "age_days": 5,
+                "subscriber_count": "40K",
+                "is_channel": False,
+            },
+            {
+                "title": "UK Founder Growth Podcast Ep 22",
+                "video_url": "https://www.youtube.com/watch?v=uk38k",
+                "channel_name": "UK Founder Growth Podcast",
+                "channel_url": "https://www.youtube.com/@UKFounderGrowth",
+                "channel_country_code": "GB",
+                "description": "Hosted by Oliver Grant, Founder at Albion Ventures. Email: oliver@albion.example",
+                "published_time": "4 days ago",
+                "age_days": 4,
+                "subscriber_count": "38.5K",
+                "is_channel": False,
+            },
+        ]
+
+    # Attach channel_country_code directly when present on candidate dict
+    with (
+        patch("app.services.page_extractor.search_youtube_http", side_effect=fake_yt_range),
+        patch("app.services.page_extractor.search_itunes_podcasts", new=AsyncMock(return_value=[])),
+    ):
+        resp = await async_client.post(
+            "/api/v1/agent/start",
+            json={
+                "instruction": "podcast in us and uk under 30k to 50k subscripers",
+                "use_browser": False,
+            },
+        )
+        assert resp.status_code == 200
+        tid = resp.json()["id"]
+        try:
+            leads = []
+            for _ in range(30):
+                st = await async_client.get(f"/api/v1/agent/status?task_id={tid}")
+                leads = st.json()["recent_leads"]
+                if len(leads) >= 1 and any(l.get("lead_stage") not in (None, "Discovered") for l in leads):
+                    break
+                await asyncio.sleep(0.25)
+
+            await asyncio.sleep(0.35)
+            st_final = await async_client.get(f"/api/v1/agent/status?task_id={tid}")
+            leads = st_final.json()["recent_leads"]
+            names = [l["podcast_name"] for l in leads]
+            assert any("UK Founder Growth" in n for n in names)
+            assert all("Tiny Micro" not in n for n in names)
+            assert all("Mega Viral" not in n for n in names)
+            assert all("Mumbai" not in n for n in names)
+            matched = next(l for l in leads if "UK Founder Growth" in l["podcast_name"])
+            assert matched["subscribers"] == "38.5K"
+            assert matched["host_full_name"] == "Oliver Grant"
+        finally:
+            await async_client.post(f"/api/v1/agent/stop?task_id={tid}")

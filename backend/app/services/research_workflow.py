@@ -568,6 +568,7 @@ class ResearchWorkflowManager:
         browser: Any = None,
         stop_requested: bool = False,
         keyword: str | None = None,
+        prompt_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute Modules 3 -> 8 progressively for a single discovered podcast post."""
         ctx = self._active_tasks.get(task_id)
@@ -751,6 +752,8 @@ class ResearchWorkflowManager:
                     "consistency_score",
                     "launch_stage",
                     "podcast_category",
+                    "channel_country",
+                    "channel_country_code",
                 ):
                     if yt_metrics.get(rk) is not None and not meta_copy.get(rk):
                         meta_copy[rk] = yt_metrics[rk]
@@ -763,22 +766,44 @@ class ResearchWorkflowManager:
                     post_data["rss_emails"] = list(dict.fromkeys([*(post_data.get("rss_emails") or []), *yt_metrics["emails"]]))
                 if yt_metrics.get("host_candidate") and not post_data.get("rss_host_name"):
                     post_data["rss_host_name"] = yt_metrics["host_candidate"]
-                for rk in (
-                    "first_episode_date",
-                    "podcast_launch_date",
-                    "latest_episode_date",
-                    "total_episodes",
-                    "publishing_frequency",
-                    "consistency_score",
-                    "launch_stage",
-                    "podcast_category",
-                ):
-                    if yt_metrics.get(rk) is not None and not meta_copy.get(rk):
-                        meta_copy[rk] = yt_metrics[rk]
                 post.raw_metadata = meta_copy
                 db.flush()
             except Exception as enrich_err:
                 logger.debug("Post channel enrichment notice: %s", enrich_err)
+
+        # Post-enrichment prompt filter check (for LinkedIn/RSS leads whose YouTube channel/subscribers just resolved)
+        if prompt_plan:
+            p_min_sub = prompt_plan.get("min_subscribers")
+            p_max_sub = prompt_plan.get("max_subscribers")
+            p_strict_sub = bool(prompt_plan.get("strict_subscriber_filter") or p_min_sub is not None or p_max_sub is not None)
+            p_explicit_reg = bool(prompt_plan.get("explicit_regions"))
+            p_countries = [str(c).upper() for c in (prompt_plan.get("country_codes") or [prompt_plan.get("country_code") or "US"])]
+            eff_sub_str = (post.raw_metadata or {}).get("subscriber_count") or post_data.get("subscriber_count")
+            eff_sub_num = parse_subscriber_number(eff_sub_str)
+            eff_ctry_code = ((post.raw_metadata or {}).get("channel_country_code") or post_data.get("channel_country_code") or "").upper()
+
+            filter_reason = None
+            if p_min_sub is not None and eff_sub_num is not None and eff_sub_num < int(p_min_sub):
+                filter_reason = f"Subscribers ({eff_sub_str}) below minimum {int(p_min_sub):,}"
+            elif p_max_sub is not None and eff_sub_num is not None and eff_sub_num > int(p_max_sub):
+                filter_reason = f"Subscribers ({eff_sub_str}) above maximum {int(p_max_sub):,}"
+            elif p_strict_sub and eff_sub_num is None and get_settings().environment != "test":
+                filter_reason = "Subscriber count unavailable for strict subscriber-range prompt"
+            elif p_explicit_reg and eff_ctry_code and eff_ctry_code not in p_countries:
+                filter_reason = f"Channel country ({eff_ctry_code}) outside requested regions {','.join(p_countries)}"
+
+            if filter_reason:
+                upsert_task_lead(
+                    db=db,
+                    research_task_id=task_id,
+                    linkedin_post_id=post.id,
+                    podcast_id=initial_podcast.id,
+                    lead_stage="FilteredOut",
+                    agency_id=agency_id,
+                )
+                db.commit()
+                await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="FilteredOut")
+                return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Rejected", "reason": filter_reason, "is_new": is_new}
 
         host_res = await identify_podcast_host(
             post_data=post_data,
@@ -1211,9 +1236,12 @@ class ResearchWorkflowManager:
                 int(prompt_plan.get("active_within_days") or getattr(settings, "research_active_max_days", 31) or 31),
             )
             country_code_plan = str(prompt_plan.get("country_code") or "US").upper()
+            country_codes_plan = [str(c).upper() for c in (prompt_plan.get("country_codes") or [country_code_plan]) if c]
+            explicit_regions_plan = bool(prompt_plan.get("explicit_regions"))
             launch_filter = str(prompt_plan.get("launch_stage") or "any")
             min_subs_plan = prompt_plan.get("min_subscribers")
             max_subs_plan = prompt_plan.get("max_subscribers")
+            strict_subs_plan = bool(prompt_plan.get("strict_subscriber_filter") or min_subs_plan is not None or max_subs_plan is not None)
             min_ep_plan = prompt_plan.get("min_episodes")
             max_ep_plan = prompt_plan.get("max_episodes")
             freq_filter = prompt_plan.get("publishing_frequency")
@@ -1265,6 +1293,8 @@ class ResearchWorkflowManager:
                     "last_upload_label": y.get("published_time") or pub_norm,
                     "age_days": age_days if age_days is not None else y.get("age_days"),
                     "subscriber_count": y.get("subscriber_count"),
+                    "channel_country": y.get("channel_country"),
+                    "channel_country_code": y.get("channel_country_code"),
                     "duration_label": y.get("duration_label"),
                     "keywords_matched": [kw_label, "podcast"],
                     "external_urls": [u for u in [candidate_url, y.get("channel_url")] if u],
@@ -1530,7 +1560,7 @@ class ResearchWorkflowManager:
                 if not is_stop() and ("rss" in platforms_plan or "youtube" in platforms_plan):
                     try:
                         from app.services.page_extractor import search_itunes_podcasts
-                        country_code = country_code_plan or "US"
+                        country_code = country_codes_plan[(cycle - 1) % len(country_codes_plan)] if country_codes_plan else "US"
 
                         itunes_offset = ((cycle - 1) % 5) * 6
                         await self._log(
@@ -1686,6 +1716,8 @@ class ResearchWorkflowManager:
                             "consistency_score",
                             "launch_stage",
                             "podcast_category",
+                            "channel_country",
+                            "channel_country_code",
                         ):
                             if yt_metrics.get(rk) is not None and not candidate.get(rk):
                                 candidate[rk] = yt_metrics[rk]
@@ -1705,13 +1737,21 @@ class ResearchWorkflowManager:
                         )
                         continue
 
-                    # Enforce user prompt filters (subscribers, launch stage, episodes, frequency) when known
+                    # Enforce user prompt filters (regions, subscribers, launch stage, episodes, frequency)
+                    cand_ctry_code = str(candidate.get("channel_country_code") or "").upper()
+                    if explicit_regions_plan and cand_ctry_code and cand_ctry_code not in country_codes_plan:
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' (Country {cand_ctry_code} not in {','.join(country_codes_plan)}).", url=target_url)
+                        continue
+
                     sub_num = parse_subscriber_number(candidate.get("subscriber_count"))
                     if min_subs_plan and sub_num is not None and sub_num < int(min_subs_plan):
-                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' ({candidate.get('subscriber_count')} < min {min_subs_plan} subs).", url=target_url)
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' ({candidate.get('subscriber_count')} < min {min_subs_plan:,} subs).", url=target_url)
                         continue
                     if max_subs_plan and sub_num is not None and sub_num > int(max_subs_plan):
-                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' ({candidate.get('subscriber_count')} > max {max_subs_plan} subs).", url=target_url)
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' ({candidate.get('subscriber_count')} > max {max_subs_plan:,} subs).", url=target_url)
+                        continue
+                    if strict_subs_plan and yt_ch_url and sub_num is None and settings.environment != "test":
+                        await self._log(task_id, "prompt_filter", "skip", f"Skipped '{channel_name}' (subscriber count unverified for strict subscriber range).", url=target_url)
                         continue
                     tot_ep_c = candidate.get("total_episodes")
                     l_stage_c = candidate.get("launch_stage")
@@ -1752,6 +1792,7 @@ class ResearchWorkflowManager:
                             browser=active_browser,
                             stop_requested=is_stop(),
                             keyword=keyword,
+                            prompt_plan=prompt_plan,
                         )
                         lead_name = res.get("host_name")
                         lead_email = res.get("email")

@@ -1156,6 +1156,27 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
     if m_cid:
         channel_id = m_cid.group(1)
 
+    channel_country = None
+    channel_country_code = None
+    m_ctry = re.search(r'"country":\s*(?:\{\s*"simpleText":\s*"([^"]+)"|"([^"]+)")', combined_text)
+    if m_ctry:
+        channel_country = (m_ctry.group(1) or m_ctry.group(2) or "").strip()
+        ctry_map = {
+            "united states": "US",
+            "usa": "US",
+            "united kingdom": "GB",
+            "uk": "GB",
+            "great britain": "GB",
+            "canada": "CA",
+            "australia": "AU",
+            "india": "IN",
+            "united arab emirates": "AE",
+            "germany": "DE",
+            "france": "FR",
+            "singapore": "SG",
+        }
+        channel_country_code = ctry_map.get(channel_country.lower())
+
     # Extract LinkedIn URLs from websites or combined script/anchor text
     linkedin_urls: list[str] = []
     for candidate_u in [*websites, *extract_urls_from_text(combined_text)]:
@@ -1210,6 +1231,8 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
         "channel_name": channel_name,
         "channel_url": canonicalize_url(channel_url) or channel_url,
         "channel_id": channel_id,
+        "channel_country": channel_country,
+        "channel_country_code": channel_country_code,
         "subscriber_count": subscriber_count,
         "latest_video_url": latest_video_url,
         "latest_episode_title": latest_episode_title,
@@ -1328,6 +1351,8 @@ async def fetch_youtube_channel_metrics(
         "linkedin_urls": [],
         "host_candidate": None,
         "channel_id": None,
+        "channel_country": None,
+        "channel_country_code": None,
     }
     base_url = canonicalize_url(channel_url) if channel_url else None
     if not base_url or ("youtube.com" not in base_url.lower() and "youtu.be" not in base_url.lower()):
@@ -1356,6 +1381,10 @@ async def fetch_youtube_channel_metrics(
                         out["subscriber_count"] = parsed["subscriber_count"]
                     if parsed.get("channel_id") and not out["channel_id"]:
                         out["channel_id"] = parsed["channel_id"]
+                    if parsed.get("channel_country") and not out["channel_country"]:
+                        out["channel_country"] = parsed["channel_country"]
+                    if parsed.get("channel_country_code") and not out["channel_country_code"]:
+                        out["channel_country_code"] = parsed["channel_country_code"]
                     if parsed.get("latest_video_url") and not out["latest_video_url"]:
                         out["latest_video_url"] = parsed["latest_video_url"]
                     if parsed.get("latest_episode_title") and not out["latest_episode_title"]:

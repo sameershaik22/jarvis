@@ -70,25 +70,52 @@ def _parse_human_number(num_str: str, suffix: str = "") -> int | None:
         return None
 
 
-def analyze_prompt_deterministically(command: str) -> dict[str, Any]:
-    """Parse user prompt into structured search topic, filters, and target deliverables."""
+def _normalize_prompt_typos(text: str) -> str:
+    """Fix common natural-language typing errors in podcast/subscriber/region prompts."""
     import re
 
-    raw = (command or "").strip()
+    out = text or ""
+    replacements = [
+        (r"\bpoadcasts?\b|\bpodcats?\b|\bpodacsts?\b", "podcast"),
+        (r"\bsubscripers?\b|\bsubcribers?\b|\bsubscibers?\b|\bsubscribres?\b", "subscribers"),
+        (r"\bfolowers?\b|\bfollwers?\b", "followers"),
+        (r"\blinkden\b|\blinkdin\b", "linkedin"),
+        (r"\bepisods?\b|\bepisod\b", "episodes"),
+        (r"\bintervews?\b", "interview"),
+        (r"\brealestate\b", "real estate"),
+    ]
+    for pat, rep in replacements:
+        out = re.sub(pat, rep, out, flags=re.IGNORECASE)
+    return out
+
+
+def analyze_prompt_deterministically(command: str) -> dict[str, Any]:
+    """Parse user prompt into structured search topic, multi-region filters, subscriber ranges, and search queries."""
+    import re
+
+    raw = _normalize_prompt_typos((command or "").strip())
     lower = raw.lower()
 
-    # 1. Detect region / country code
-    country_code = "US"
-    if re.search(r"\b(uk|united kingdom|britain|london)\b", lower):
-        country_code = "GB"
-    elif re.search(r"\b(india|indian|mumbai|bangalore|delhi)\b", lower):
-        country_code = "IN"
-    elif re.search(r"\b(canada|canadian|toronto|vancouver)\b", lower):
-        country_code = "CA"
-    elif re.search(r"\b(australia|australian|sydney|melbourne)\b", lower):
-        country_code = "AU"
-    elif re.search(r"\b(uae|dubai|abu dhabi)\b", lower):
-        country_code = "AE"
+    # 1. Detect ALL requested regions / countries (e.g. "in US and UK" -> ["US", "GB"])
+    region_rules = [
+        ("US", "US", r"\b(us|usa|u\.s\.?|united states|america|american)\b"),
+        ("GB", "UK", r"\b(uk|u\.k\.?|united kingdom|britain|british|england|london)\b"),
+        ("IN", "India", r"\b(india|indian|mumbai|bangalore|bengaluru|delhi)\b"),
+        ("CA", "Canada", r"\b(canada|canadian|toronto|vancouver)\b"),
+        ("AU", "Australia", r"\b(australia|australian|sydney|melbourne)\b"),
+        ("AE", "UAE", r"\b(uae|dubai|abu dhabi)\b"),
+    ]
+    country_codes: list[str] = []
+    region_labels: list[str] = []
+    for code, lbl, pat in region_rules:
+        if re.search(pat, lower):
+            if code not in country_codes:
+                country_codes.append(code)
+                region_labels.append(lbl)
+    explicit_regions = bool(country_codes)
+    if not country_codes:
+        country_codes = ["US"]
+    country_code = country_codes[0]
 
     # 2. Detect active upload window (default 31 days)
     active_days = get_settings().research_active_max_days
@@ -116,24 +143,40 @@ def analyze_prompt_deterministically(command: str) -> dict[str, Any]:
     elif re.search(r"\b(established|long[\s\-]running|veteran|mature)\b", lower):
         launch_stage = "established"
 
-    # 4. Subscriber / follower thresholds
+    # 4. Subscriber / follower RANGE FIRST (e.g. "under 30k to 50k subscribers", "30 to 50k subscribers", "between 30k and 50k")
     min_subscribers: int | None = None
     max_subscribers: int | None = None
-    m_min_sub = re.search(
-        r"(?:at\s+least|min(?:imum)?|more\s+than|above|over|>=\s*|>\s*)(\d[\d,\.]*)\s*([km]?)\+?\s*(?:subscribers?|subs|followers?)",
+    m_range = re.search(
+        r"(?:under|between|from|within|around|with)?\s*"
+        r"(\d[\d,\.]*)\s*([km]?)\s*(?:to|and|-|–|—)\s*"
+        r"(\d[\d,\.]*)\s*([km]?)\+?\s*(?:subscribers?|subs?|followers?)",
         lower,
     )
-    if not m_min_sub:
-        m_min_sub = re.search(r"\b(\d[\d,\.]*)\s*([km]?)\+\s*(?:subscribers?|subs|followers?)", lower)
-    if m_min_sub:
-        min_subscribers = _parse_human_number(m_min_sub.group(1), m_min_sub.group(2))
+    if m_range:
+        n1, s1, n2, s2 = m_range.group(1), m_range.group(2), m_range.group(3), m_range.group(4)
+        if not s1 and s2:
+            s1 = s2
+        v1 = _parse_human_number(n1, s1)
+        v2 = _parse_human_number(n2, s2)
+        if v1 is not None and v2 is not None:
+            min_subscribers = min(v1, v2)
+            max_subscribers = max(v1, v2)
+    else:
+        m_min_sub = re.search(
+            r"(?:at\s+least|min(?:imum)?|more\s+than|above|over|>=\s*|>\s*)(\d[\d,\.]*)\s*([km]?)\+?\s*(?:subscribers?|subs?|followers?)",
+            lower,
+        )
+        if not m_min_sub:
+            m_min_sub = re.search(r"\b(\d[\d,\.]*)\s*([km]?)\+\s*(?:subscribers?|subs?|followers?)", lower)
+        if m_min_sub:
+            min_subscribers = _parse_human_number(m_min_sub.group(1), m_min_sub.group(2))
 
-    m_max_sub = re.search(
-        r"(?:under|less\s+than|below|max(?:imum)?|<=\s*|<\s*)(\d[\d,\.]*)\s*([km]?)\s*(?:subscribers?|subs|followers?)",
-        lower,
-    )
-    if m_max_sub:
-        max_subscribers = _parse_human_number(m_max_sub.group(1), m_max_sub.group(2))
+        m_max_sub = re.search(
+            r"(?:under|less\s+than|below|up\s+to|max(?:imum)?|<=\s*|<\s*)(\d[\d,\.]*)\s*([km]?)\s*(?:subscribers?|subs?|followers?)",
+            lower,
+        )
+        if m_max_sub:
+            max_subscribers = _parse_human_number(m_max_sub.group(1), m_max_sub.group(2))
 
     # 5. Episode count bounds
     min_episodes: int | None = None
@@ -178,43 +221,77 @@ def analyze_prompt_deterministically(command: str) -> dict[str, Any]:
     elif "only linkedin" in lower or "linkedin only" in lower:
         platforms = ["linkedin"]
 
-    # 9. Strip filter clauses before calling extract_keyword_from_text so search queries stay clean
+    # 9. Strip filter/range/region clauses cleanly so topic stays tight & searchable
     cleaned_for_topic = raw
     filter_strip_patterns = [
-        r"\b(?:with|having)\s+(?:at\s+least|min|over|above|under|below)?\s*\d[\d,\.]*\s*[km]?\+?\s*(?:subscribers?|subs|followers?|episodes?)\b",
+        r"(?:with|having|under|between|from|within|around)?\s*\d[\d,\.]*\s*[km]?\s*(?:to|and|-|–|—)\s*\d[\d,\.]*\s*[km]?\+?\s*(?:subscribers?|subs?|followers?)",
+        r"\b(?:with|having)?\s*(?:at\s+least|min(?:imum)?|more\s+than|above|over|under|less\s+than|below|up\s+to|max(?:imum)?)\s*\d[\d,\.]*\s*[km]?\+?\s*(?:subscribers?|subs?|followers?|episodes?)\b",
+        r"\b\d[\d,\.]*\s*[km]?\+\s*(?:subscribers?|subs?|followers?|episodes?)\b",
         r"\b(?:uploaded|posted|active|published|launched|started)\s+(?:in\s+the\s+|within\s+the\s+|at\s+least\s+)?(?:last|past)?\s*\d*\s*(?:days?|weeks?|months?|years?|week|month)\b",
         r"\b(?:newly\s+launched|established|weekly|bi-?weekly|monthly)\b",
         r"\b(?:with|and)\s+(?:their\s+)?(?:business\s+emails?|emails?|linkedin(?:\s+profiles?|\s+links?)?|subscribers?|followers?|company\s+profiles?|websites?|contact\s+pages?)\b",
         r"\b(?:from|on)\s+(?:both\s+)?(?:youtube\s+and\s+linkedin|linkedin\s+and\s+youtube|youtube|linkedin)\b",
+        r"\bin\s+(?:the\s+)?(?:us|usa|uk|united states|united kingdom|india|canada|australia|uae)(?:\s*(?:,|and)\s*(?:the\s+)?(?:us|usa|uk|united states|united kingdom|india|canada|australia|uae))*\b",
     ]
     for fp in filter_strip_patterns:
         cleaned_for_topic = re.sub(fp, " ", cleaned_for_topic, flags=re.IGNORECASE)
     cleaned_for_topic = re.sub(r"\s+", " ", cleaned_for_topic).strip(" ,.;:-")
     topic = extract_keyword_from_text(cleaned_for_topic or raw)
 
+    # Build intelligent search queries tailored to regions & topic (instead of literal filter noise)
+    search_queries: list[str] = []
+    is_generic_podcast = topic.lower() in ("podcast", "podcasts", "general podcast")
+    active_regs = region_labels if region_labels else ["US"]
+    if is_generic_podcast:
+        for reg in active_regs:
+            search_queries.extend([
+                f"{reg} business founder podcast channel",
+                f"{reg} entrepreneurship marketing podcast",
+                f"{reg} tech SaaS podcast interview",
+                f"{reg} real estate investing podcast",
+            ])
+    else:
+        for reg in active_regs:
+            if explicit_regions:
+                search_queries.append(f"{topic} {reg}")
+                search_queries.append(f"{topic} {reg} host interview")
+            else:
+                search_queries.append(topic)
+                search_queries.append(f"{topic} host interview")
+                search_queries.append(f"{topic} founder")
+    search_queries = list(dict.fromkeys(search_queries))[:6]
+
+    sub_summary = ""
+    if min_subscribers is not None and max_subscribers is not None:
+        sub_summary = f", Subscribers={min_subscribers:,}-{max_subscribers:,}"
+    elif min_subscribers is not None:
+        sub_summary = f", MinSubs={min_subscribers:,}+"
+    elif max_subscribers is not None:
+        sub_summary = f", MaxSubs<={max_subscribers:,}"
+
     return {
         "topic": topic,
         "country_code": country_code,
+        "country_codes": country_codes,
+        "region_labels": region_labels,
+        "explicit_regions": explicit_regions,
         "active_within_days": active_days,
         "launch_stage": launch_stage,
         "min_subscribers": min_subscribers,
         "max_subscribers": max_subscribers,
+        "strict_subscriber_filter": bool(min_subscribers is not None or max_subscribers is not None),
         "min_episodes": min_episodes,
         "max_episodes": max_episodes,
         "publishing_frequency": pub_freq,
         "podcast_category": podcast_category,
         "platforms": platforms,
         "require_email": "email" in lower or "contact" in lower,
-        "require_linkedin": "linkedin" in lower or "linkden" in lower,
-        "search_queries": [
-            topic,
-            f"{topic} host interview",
-            f"{topic} founder",
-        ],
+        "require_linkedin": "linkedin" in lower,
+        "search_queries": search_queries,
         "summary": (
-            f"Topic='{topic}', Region={country_code}, Active<={active_days}d"
+            f"Topic='{topic}', Regions={','.join(country_codes)}, Active<={active_days}d"
+            f"{sub_summary}"
             f"{f', Launch={launch_stage}' if launch_stage != 'any' else ''}"
-            f"{f', MinSubs={min_subscribers}' if min_subscribers else ''}"
             f"{f', Category={podcast_category}' if podcast_category else ''}"
         ),
     }
@@ -443,17 +520,18 @@ class AIPlanner:
             return base_plan
 
         analysis_prompt = (
-            "Analyze this user podcast lead-generation request before starting research. "
-            "Extract exact topic, filters, and search queries. Return strict JSON with keys:\n"
-            "topic (concise search topic e.g. 'B2B SaaS Podcast'), "
-            "country_code (2-letter ISO code e.g. 'US', 'GB', 'IN', 'CA', 'AU'), "
-            "active_within_days (int, default 31 if active/recent podcast implied), "
+            "You are the query understanding & lead-planning brain (like ChatGPT/Claude) for Jarvis AI, a podcast lead-finding agent.\n"
+            "Handle typos naturally (e.g. 'subscripers' = subscribers, 'poadcast' = podcast, 'under 30k to 50k' = min 30000 max 50000).\n"
+            "Extract exact topic, regions, subscriber bounds, and targeted search queries. Return strict JSON with keys:\n"
+            "topic (clean search topic e.g. 'B2B SaaS Podcast' or 'Podcast'), "
+            "country_codes (array of 2-letter ISO codes e.g. ['US', 'GB']), "
+            "active_within_days (int, default 31), "
             "launch_stage ('newly_launched' | 'established' | 'any'), "
             "min_subscribers (int or null), max_subscribers (int or null), "
             "publishing_frequency ('Weekly' | 'Bi-Weekly' | 'Monthly' | null), "
             "podcast_category (string or null), "
-            "search_queries (array of 3-5 targeted podcast search queries for YouTube/LinkedIn), "
-            "summary (one-line summary of what data & filters will be applied).\n"
+            "search_queries (array of 4-6 realistic high-yield podcast search queries covering every requested country/niche), "
+            "summary (one-line summary of exact filters & target leads).\n"
             f"User prompt: {command}"
         )
 
@@ -484,8 +562,17 @@ class AIPlanner:
             merged = dict(base_plan)
             if isinstance(ai_plan.get("topic"), str) and ai_plan["topic"].strip():
                 merged["topic"] = ai_plan["topic"].strip()
-            if isinstance(ai_plan.get("country_code"), str) and len(ai_plan["country_code"].strip()) == 2:
-                merged["country_code"] = ai_plan["country_code"].strip().upper()
+            if isinstance(ai_plan.get("country_codes"), list) and ai_plan["country_codes"]:
+                codes = [str(c).strip().upper() for c in ai_plan["country_codes"] if len(str(c).strip()) == 2]
+                if codes:
+                    merged["country_codes"] = codes
+                    merged["country_code"] = codes[0]
+                    merged["explicit_regions"] = True
+            elif isinstance(ai_plan.get("country_code"), str) and len(ai_plan["country_code"].strip()) == 2:
+                c_up = ai_plan["country_code"].strip().upper()
+                if not merged.get("explicit_regions"):
+                    merged["country_code"] = c_up
+                    merged["country_codes"] = [c_up]
             if isinstance(ai_plan.get("active_within_days"), (int, float)) and ai_plan["active_within_days"] > 0:
                 merged["active_within_days"] = int(ai_plan["active_within_days"])
             if ai_plan.get("launch_stage") in ("newly_launched", "established", "any"):
@@ -494,6 +581,9 @@ class AIPlanner:
                 merged["min_subscribers"] = int(ai_plan["min_subscribers"])
             if ai_plan.get("max_subscribers") is not None and merged.get("max_subscribers") is None:
                 merged["max_subscribers"] = int(ai_plan["max_subscribers"])
+            merged["strict_subscriber_filter"] = bool(
+                merged.get("min_subscribers") is not None or merged.get("max_subscribers") is not None
+            )
             if ai_plan.get("publishing_frequency") and not merged.get("publishing_frequency"):
                 merged["publishing_frequency"] = str(ai_plan["publishing_frequency"])
             if ai_plan.get("podcast_category"):

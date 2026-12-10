@@ -461,6 +461,8 @@ def query_research_leads(
             ev_list.extend(evidence_map.get(("contact", contact.id), []))
 
         lk_obj = task_link_map.get(post.id)
+        if research_task_id is not None and lk_obj is not None and lk_obj.lead_stage == "FilteredOut":
+            continue
         eff_tid = research_task_id if (research_task_id is not None and lk_obj is not None) else (lk_obj.research_task_id if lk_obj else post.research_task_id)
         lead = _build_lead_dict(
             podcast,
