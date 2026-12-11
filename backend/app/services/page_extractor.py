@@ -783,7 +783,7 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
         innertube_payload["params"] = "EgIQAg%3D%3D"
 
     try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
             it_resp = await client.post(
                 "https://www.youtube.com/youtubei/v1/search",
                 json=innertube_payload,
@@ -813,7 +813,7 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
         sp_param = "&sp=EgIQAg%253D%253D"
     url = f"https://www.youtube.com/results?search_query={encoded}{sp_param}&gl={gl_code}"
     try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 parsed = parse_youtube_search_results_from_html(resp.text)
@@ -849,16 +849,16 @@ async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) 
     try:
         chunks: list[str] = []
         total_len = 0
-        async with client.stream("GET", feed_url, timeout=4.0) as resp:
+        async with client.stream("GET", feed_url, timeout=2.5) as resp:
             if resp.status_code != 200:
                 return meta
             async for chunk in resp.aiter_text():
                 chunks.append(chunk)
                 total_len += len(chunk)
-                if total_len >= 160000:
+                if total_len >= 120000:
                     break
-        xml_chunk = "".join(chunks)[:180000]
-        truncated_feed = total_len >= 160000 and "</rss>" not in xml_chunk.lower()
+        xml_chunk = "".join(chunks)[:130000]
+        truncated_feed = total_len >= 120000 and "</rss>" not in xml_chunk.lower()
         item_idx = xml_chunk.find("<item")
         channel_xml = xml_chunk[:item_idx] if item_idx != -1 else xml_chunk
         first_item_xml = ""
@@ -953,7 +953,7 @@ async def search_itunes_podcasts(
         "Accept-Language": "en-US,en;q=0.9",
     }
     try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(
                 "https://itunes.apple.com/search",
                 params={
@@ -970,10 +970,10 @@ async def search_itunes_podcasts(
                 if not sliced:
                     return []
 
-                # Concurrently inspect RSS feeds for up to 8 shows to extract host, website, and business email
+                # Concurrently inspect RSS feeds for up to 5 shows to extract host, website, and business email quickly
                 rss_tasks = [
                     _fetch_podcast_rss_metadata(client, r.get("feedUrl", ""))
-                    for r in sliced[:8]
+                    for r in sliced[:5]
                 ]
                 rss_metas = await asyncio.gather(*rss_tasks, return_exceptions=True)
 

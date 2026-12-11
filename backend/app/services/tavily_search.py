@@ -54,7 +54,7 @@ async def _search_serper(
             payload["tbs"] = "qdr:y"
 
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=4.0) as client:
             resp = await client.post(
                 "https://google.serper.dev/search",
                 headers={
@@ -268,6 +268,22 @@ async def search_tavily(
     if settings.environment == "test":
         return []
 
+    has_live_serp_provider = False
+
+    # 1. Try Serper.dev FIRST when configured (fast Google SERP, avoids Tavily quota timeouts)
+    if (
+        time.monotonic() >= _serper_cooldown_until
+        and settings.serper_api_key
+        and settings.serper_api_key.strip()
+    ):
+        res = await _search_serper(cleaned_query, max_results=max_results, include_domains=include_domains, recent_days=recent_days)
+        if res:
+            return res
+        # If Serper didn't enter cooldown (returned 200 OK with empty results), avoid slow DDG scraping
+        if time.monotonic() >= _serper_cooldown_until:
+            has_live_serp_provider = True
+
+    # 2. Try Tavily API if configured and not cooled down
     if (
         time.monotonic() >= _tavily_cooldown_until
         and settings.tavily_api_key
@@ -285,27 +301,26 @@ async def search_tavily(
             payload["exclude_domains"] = exclude_domains
 
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
+            async with httpx.AsyncClient(timeout=4.0) as client:
                 resp = await client.post("https://api.tavily.com/search", json=payload)
                 if resp.status_code == 200:
                     data = resp.json()
                     results = data.get("results", [])
+                    has_live_serp_provider = True
                     if results:
                         logger.info("Tavily search for '%s' returned %d results", cleaned_query, len(results))
                         return results
                 else:
                     if resp.status_code in (401, 403, 429, 432):
-                        _tavily_cooldown_until = time.monotonic() + 300.0
+                        _tavily_cooldown_until = time.monotonic() + 3600.0
                     logger.warning("Tavily search returned status %d (%s). Falling back to resilient web discovery.", resp.status_code, resp.text[:120])
         except Exception as exc:  # noqa: BLE001
             logger.warning("Tavily search notice for query '%s': %s. Falling back to resilient web discovery.", cleaned_query, exc)
 
-    # 1. Try Serper.dev (2,500 free Google SERP queries, no credit card)
-    res = await _search_serper(cleaned_query, max_results=max_results, include_domains=include_domains, recent_days=recent_days)
-    if res:
-        return res
+    if has_live_serp_provider:
+        return []
 
-    # 2. Try Exa.ai ($10/mo free credits, no credit card)
+    # 3. Try Exa.ai ($10/mo free credits, no credit card)
     res = await _search_exa(cleaned_query, max_results=max_results, include_domains=include_domains, exclude_domains=exclude_domains, recent_days=recent_days)
     if res:
         return res
