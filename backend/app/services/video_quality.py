@@ -332,3 +332,28 @@ def evaluate_lead_quality_and_opportunity(
 
     return lead_score, opportunity
 
+
+def derive_production_requirements(
+    *,
+    has_youtube_shorts: str | None = None,
+    publishing_frequency: str | None = None,
+    launch_stage: str | None = None,
+    video_format_types: str | None = None,
+    video_quality: str | None = None,
+) -> str:
+    """Summarize concrete podcast production, editing, and short-form repurposing needs for outreach."""
+    needs: list[str] = []
+    if (has_youtube_shorts or "").lower() in ("no", "", "unavailable"):
+        needs.append("Short-form YouTube Shorts & social clip repurposing")
+    if publishing_frequency in ("Monthly", "Irregular", "Single Episode"):
+        needs.append("Consistent episode editing & production turnaround")
+    if launch_stage == "Newly Launched":
+        needs.append("Podcast launch & multi-platform production support")
+    if video_quality in (None, "Low", "Medium"):
+        needs.append("Video polish, framing & audio mastering")
+    if not needs:
+        needs.append(
+            f"Scale editing & multi-channel repurposing ({video_format_types or 'podcast episodes'})"
+        )
+    return "; ".join(needs[:3])
+

@@ -194,6 +194,11 @@ async def test_continuous_streaming_concurrent_tasks_manual_stop_and_exports(asy
                     break
                 await asyncio.sleep(0.35)
 
+            while not q.empty():
+                ev = q.get_nowait()
+                if ev.get("task_id") == re_task_id and ev.get("lead_stage"):
+                    observed_stages.append(ev["lead_stage"])
+
             assert len(re_leads) >= 3, f"Expected >2 leads continuously, got {len(re_leads)}"
             assert len(ai_leads) >= 1, f"Expected concurrent Task 2 leads, got {len(ai_leads)}"
             assert "Discovered" in observed_stages
@@ -774,3 +779,100 @@ async def test_invalid_non_podcast_leads_removed_and_deterministic_host_skips_ll
             assert llm_extract_spy.call_count == 0
         finally:
             await async_client.post(f"/api/v1/agent/stop?task_id={tid}")
+
+
+@pytest.mark.asyncio
+async def test_icp_15_point_usa_uk_podcast_production_prompt_and_export(async_client):
+    """Verify full 15-point USA/UK podcast production ICP prompt parsing, 30d/60d counts, Shorts/formats, and export columns."""
+    from datetime import datetime, timedelta, timezone
+    from app.services.ai_planner import analyze_prompt_deterministically
+    from app.services.export_service import EXCEL_COLUMNS
+    from app.services.page_extractor import classify_video_format_types, compute_publishing_metrics
+
+    icp_prompt = (
+        "Your primary task is to identify active podcast creators, podcast production companies and business podcasts "
+        "in the USA and UK that could become potential clients for professional podcast production services. "
+        "For every lead, identify: "
+        "1. Podcast name, niche and country. "
+        "2. YouTube channel URL and subscriber count (between 1,000 and 40,000). "
+        "4. Number of videos published in the last 30 and 60 days. "
+        "8. Whether they publish YouTube Shorts or other short-form content. "
+        "Target the USA and UK, with a subscriber range of 1,000-50,000."
+    )
+    plan = analyze_prompt_deterministically(icp_prompt)
+    assert set(plan["country_codes"]) == {"US", "GB"}
+    assert plan["min_subscribers"] == 1000
+    assert plan["max_subscribers"] == 50000
+    assert plan["topic"] == "Business Podcast"
+    assert all("primary task" not in q.lower() for q in plan["search_queries"])
+
+    now = datetime.now(timezone.utc)
+    dates = [now - timedelta(days=d) for d in (2, 9, 16, 23, 38, 52, 75)]
+    pub_m = compute_publishing_metrics(dates)
+    assert pub_m["videos_last_30d"] == 4
+    assert pub_m["videos_last_60d"] == 6
+    fmt = classify_video_format_types(["Founder Interview Ep 10 with CEO", "Panel Roundtable"], ["45:00", "52:00"], has_shorts=False)
+    assert "Full-Length Interviews" in fmt and "Panel Discussions" in fmt
+
+    # Run through DB + Export check
+    db = SessionLocal()
+    try:
+        t = ResearchTask(
+            user_instruction=icp_prompt,
+            search_keyword=plan["topic"],
+            task_status="stopped",
+            progress=100,
+        )
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        await workflow_manager.process_single_post(
+            db=db,
+            task_id=t.id,
+            post_data={
+                "post_url": "https://www.youtube.com/watch?v=icp12345",
+                "post_caption": "UK Founders Business Podcast Episode 40 hosted by Oliver Grant, Founder at Grant Advisory. Email: oliver@grantadvisory.example",
+                "posting_account": "UK Founders Business Podcast",
+                "youtube_channel_url": "https://www.youtube.com/@UKFoundersBiz",
+                "video_url": "https://www.youtube.com/watch?v=icp12345",
+                "podcast_name": "UK Founders Business Podcast",
+                "subscriber_count": "24.5K",
+                "channel_country": "United Kingdom",
+                "channel_country_code": "GB",
+                "videos_last_30d": 4,
+                "videos_last_60d": 6,
+                "has_youtube_shorts": "No",
+                "video_format_types": "Full-Length Interviews",
+                "publishing_frequency": "Weekly",
+                "podcast_category": "Business & Entrepreneurship",
+                "host_linkedin_url": "https://www.linkedin.com/in/oliver-grant-uk",
+                "official_website": "https://grantadvisory.example",
+                "published_at": now - timedelta(days=2),
+                "published_label": "2 days ago",
+                "age_days": 2,
+                "is_podcast_source": True,
+                "keywords_matched": ["business", "podcast"],
+            },
+            allow_live_browser=False,
+            keyword=plan["topic"],
+            prompt_plan=plan,
+        )
+        leads = query_research_leads(db, research_task_id=t.id)
+        assert len(leads) == 1
+        row = leads[0]
+        assert row["country"] == "United Kingdom"
+        assert row["videos_last_30d"] == 4
+        assert row["videos_last_60d"] == 6
+        assert row["has_youtube_shorts"] == "No"
+        assert row["video_format_types"] == "Full-Length Interviews"
+        assert "Shorts" in row["production_requirements"]
+
+        xlsx = await async_client.get(f"/api/v1/export/excel?research_task_id={t.id}")
+        assert xlsx.status_code == 200
+        wb = load_workbook(BytesIO(xlsx.content))
+        ws = wb["All Leads"]
+        headers = [ws.cell(row=1, column=i).value for i in range(1, ws.max_column + 1)]
+        for expected_col in ("Country", "Videos (30d)", "Videos (60d)", "Video Format Types", "YouTube Shorts", "Production Requirements"):
+            assert expected_col in headers
+    finally:
+        db.close()

@@ -209,6 +209,8 @@ def compute_publishing_metrics(
             "publishing_frequency": None,
             "consistency_score": None,
             "launch_stage": stage,
+            "videos_last_30d": 0,
+            "videos_last_60d": 0,
         }
 
     earliest = clean_dates[0]
@@ -260,6 +262,8 @@ def compute_publishing_metrics(
 
     first_str = earliest.strftime("%Y-%m-%d")
     launch_str = first_str if exact_history else f"On or before {first_str}"
+    videos_last_30d = sum(1 for d in clean_dates if (now - d).days <= 30)
+    videos_last_60d = sum(1 for d in clean_dates if (now - d).days <= 60)
     return {
         "first_episode_date": first_str if exact_history else None,
         "podcast_launch_date": launch_str,
@@ -268,7 +272,27 @@ def compute_publishing_metrics(
         "publishing_frequency": frequency,
         "consistency_score": consistency_score,
         "launch_stage": launch_stage,
+        "videos_last_30d": videos_last_30d,
+        "videos_last_60d": videos_last_60d,
     }
+
+
+def classify_video_format_types(titles: list[str], durations: list[str], has_shorts: bool = False) -> str:
+    """Classify podcast video production styles (interviews, solo/talking-head, panel, shorts)."""
+    formats: list[str] = []
+    joined = " ".join(titles).lower()
+    if any(k in joined for k in ("interview", "ft.", "feat.", "with ", "guest", "ep.", "episode", "founder", "ceo")):
+        formats.append("Full-Length Interviews")
+    if any(k in joined for k in ("panel", "roundtable", "debate", "town hall")):
+        formats.append("Panel Discussions")
+    if any(k in joined for k in ("solo", "monologue", "commentary", "breakdown", "q&a")):
+        formats.append("Solo Podcast")
+    if not formats:
+        formats.append("Talking-Head Podcast")
+    if has_shorts or any(k in joined for k in ("#shorts", "clip", "highlight")):
+        if "Short-Form Clips" not in formats:
+            formats.append("Short-Form Clips")
+    return ", ".join(formats[:3])
 
 
 def parse_subscriber_count(text: str | None) -> str | None:
@@ -1124,6 +1148,21 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
             if c and c not in websites and not any(d in host for d in ignored_domains):
                 websites.append(c)
 
+    # Unwrap YouTube SPA JSON redirect links inside ytInitialData (e.g. channelExternalLinkViewModel)
+    from urllib.parse import unquote
+    for redir_q in re.findall(r"(?:youtube\.com)?/redirect\?[^\"'\s\\]*?\bq=([^\"'\s&\\]+)", combined_text):
+        raw_t = unquote(redir_q).strip()
+        if raw_t.startswith("http"):
+            c = canonicalize_url(raw_t)
+            host = urlparse(c or "").netloc.lower()
+            if c and c not in websites and not any(d in host for d in ignored_domains):
+                websites.append(c)
+    for json_u in extract_urls_from_text(combined_text):
+        if "linkedin.com/" in json_u.lower():
+            cu = canonicalize_url(json_u)
+            if cu and cu not in websites:
+                websites.append(cu)
+
     title_tag = soup.find("title")
     channel_name = title_tag.get_text(strip=True).replace(" - YouTube", "") if title_tag else ""
     if not channel_name or channel_name.lower() in ("youtube", "about"):
@@ -1194,7 +1233,13 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
     last_upload_label = None
     last_upload_age_days = None
     episode_dates: list[datetime] = []
+    episode_titles: list[str] = []
+    episode_durations: list[str] = []
     has_podcasts_tab = bool(re.search(r'"tabRenderer":\s*\{[^}]*?"title":\s*"Podcasts"', combined_text))
+    has_youtube_shorts = bool(
+        re.search(r'"tabRenderer":\s*\{[^}]*?"title":\s*"Shorts"', combined_text)
+        or "/shorts/" in combined_text
+    )
     total_videos_hint: int | None = None
     m_vc = re.search(r'"(?:videoCountText|videosCountText)":\s*\{[^}]*?(?:"simpleText"|"content"):\s*"([\d,]+)\s+videos?"', combined_text, re.IGNORECASE)
     if not m_vc:
@@ -1216,6 +1261,10 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
                     yt_vids = _extract_yt_results_from_data(yt_data)
                     for v in yt_vids:
                         if not v.get("is_channel") and v.get("video_url"):
+                            if v.get("title"):
+                                episode_titles.append(str(v["title"]))
+                            if v.get("duration_label"):
+                                episode_durations.append(str(v["duration_label"]))
                             if not latest_video_url:
                                 latest_video_url = v.get("video_url")
                                 latest_episode_title = v.get("title")
@@ -1242,6 +1291,10 @@ def parse_youtube_about_from_html(html: str, channel_url: str) -> dict[str, Any]
         "last_upload_label": last_upload_label,
         "last_upload_age_days": last_upload_age_days,
         "episode_dates": episode_dates,
+        "episode_titles": episode_titles,
+        "episode_durations": episode_durations,
+        "has_youtube_shorts": "Yes" if has_youtube_shorts else "No",
+        "video_format_types": classify_video_format_types(episode_titles, episode_durations, has_shorts=has_youtube_shorts),
         "total_videos_hint": total_videos_hint,
         "has_podcasts_tab": has_podcasts_tab,
         "emails": emails,
@@ -1369,6 +1422,9 @@ async def fetch_youtube_channel_metrics(
     }
     clean_base = base_url.split("?")[0].rstrip("/")
     collected_dates: list[datetime] = []
+    ep_titles: list[str] = []
+    ep_durations: list[str] = []
+    has_shorts = False
     total_videos_hint: int | None = None
 
     try:
@@ -1396,6 +1452,12 @@ async def fetch_youtube_channel_metrics(
                         out["last_upload_age_days"] = parsed.get("last_upload_age_days")
                     if parsed.get("episode_dates"):
                         collected_dates.extend(parsed["episode_dates"])
+                    if parsed.get("episode_titles"):
+                        ep_titles.extend(parsed["episode_titles"])
+                    if parsed.get("episode_durations"):
+                        ep_durations.extend(parsed["episode_durations"])
+                    if parsed.get("has_youtube_shorts") == "Yes":
+                        has_shorts = True
                     if parsed.get("total_videos_hint"):
                         total_videos_hint = int(parsed["total_videos_hint"])
                     if parsed.get("has_podcasts_tab") or "podcast" in (parsed.get("channel_name") or "").lower():
@@ -1460,6 +1522,8 @@ async def fetch_youtube_channel_metrics(
                         out["linkedin_urls"].append(lu)
                 if about_res.get("host_candidate") and not out["host_candidate"]:
                     out["host_candidate"] = about_res["host_candidate"]
+                if about_res.get("has_youtube_shorts") == "Yes":
+                    has_shorts = True
 
             if isinstance(atom_xml, str):
                 entries = atom_xml.split("<entry>")[1:]
@@ -1478,8 +1542,11 @@ async def fetch_youtube_channel_metrics(
                         if m_vid_link and not out["latest_video_url"]:
                             out["latest_video_url"] = canonicalize_url(m_vid_link.group(1))
                         m_title = re.search(r"<title>(.*?)</title>", entry)
-                        if m_title and not out["latest_episode_title"]:
-                            out["latest_episode_title"] = html_lib.unescape(m_title.group(1).strip())
+                        if m_title:
+                            t_clean = html_lib.unescape(m_title.group(1).strip())
+                            ep_titles.append(t_clean)
+                            if idx == 0 and not out["latest_episode_title"]:
+                                out["latest_episode_title"] = t_clean
 
             if isinstance(v_details, dict):
                 for em in v_details.get("emails", []):
@@ -1501,13 +1568,19 @@ async def fetch_youtube_channel_metrics(
             if len(collected_dates) >= 3:
                 out["is_podcast_channel"] = True
 
-            if collected_dates or total_videos_hint:
+            if collected_dates or total_videos_hint or ep_titles:
                 pub_metrics = compute_publishing_metrics(
                     collected_dates,
                     reported_total=total_videos_hint,
                     is_partial_window=bool(total_videos_hint and total_videos_hint > len(collected_dates)),
                 )
                 out.update(pub_metrics)
+                out["has_youtube_shorts"] = "Yes" if has_shorts else "No"
+                out["video_format_types"] = classify_video_format_types(
+                    ep_titles,
+                    ep_durations,
+                    has_shorts=has_shorts,
+                )
     except Exception as exc:
         logger.debug("fetch_youtube_channel_metrics notice for '%s': %s", channel_url, exc)
     return out

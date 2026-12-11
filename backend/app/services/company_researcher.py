@@ -39,6 +39,7 @@ async def research_host_company(
     post_external_urls: list[str] | None = None,
     browser: BrowserController | None = None,
     allow_live_browser: bool = True,
+    podcast_name: str | None = None,
 ) -> HostCompanyResearchResult:
     """Module 6: Verify ONLY the podcast host's profile and associated company.
 
@@ -68,7 +69,8 @@ async def research_host_company(
     async def _find_host_li():
         if not (host_name and not resolved_host_linkedin):
             return []
-        return await search_tavily(f'"{host_name}" {company_name or "podcast"} site:linkedin.com/in', max_results=3)
+        ctx_hint = company_name or podcast_name or "podcast host"
+        return await search_tavily(f'{host_name} {ctx_hint} site:linkedin.com/in', max_results=3)
 
     async def _find_comp_li():
         if not (company_name and not company_linkedin_url):

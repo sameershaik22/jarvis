@@ -268,7 +268,7 @@ export default function AgentWorkspacePage() {
 
   useEffect(() => {
     loadStatus();
-    const pollMs = status?.agent_state === "running" ? 2000 : 4500;
+    const pollMs = status?.agent_state === "running" ? 1500 : 4500;
     const timer = setInterval(() => loadStatus(), pollMs);
     let es: EventSource | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -279,7 +279,7 @@ export default function AgentWorkspacePage() {
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
           loadStatus();
-        }, 500);
+        }, 150);
       };
       es.onerror = () => {
         // Suppress noisy network errors during cold-start spin-ups

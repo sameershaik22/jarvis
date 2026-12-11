@@ -143,24 +143,38 @@ def analyze_prompt_deterministically(command: str) -> dict[str, Any]:
     elif re.search(r"\b(established|long[\s\-]running|veteran|mature)\b", lower):
         launch_stage = "established"
 
-    # 4. Subscriber / follower RANGE FIRST (e.g. "under 30k to 50k subscribers", "30 to 50k subscribers", "between 30k and 50k")
+    # 4. Subscriber / follower RANGE FIRST (e.g. "30k to 50k subscribers", "subscriber count (between 1,000 and 40,000)", "1,000-50,000")
     min_subscribers: int | None = None
     max_subscribers: int | None = None
-    m_range = re.search(
-        r"(?:under|between|from|within|around|with)?\s*"
-        r"(\d[\d,\.]*)\s*([km]?)\s*(?:to|and|-|–|—)\s*"
-        r"(\d[\d,\.]*)\s*([km]?)\+?\s*(?:subscribers?|subs?|followers?)",
-        lower,
+    range_matches = list(
+        re.finditer(
+            r"(?:subscriber(?:s|\s+count|\s+range)?|followers?)[^\d\n]{0,20}"
+            r"(\d[\d,\.]*)\s*([km]?)\s*(?:to|and|-|–|—)\s*(\d[\d,\.]*)\s*([km]?)\+?",
+            lower,
+        )
+    ) + list(
+        re.finditer(
+            r"(?:under|between|from|within|around|with)?\s*"
+            r"(\d[\d,\.]*)\s*([km]?)\s*(?:to|and|-|–|—)\s*"
+            r"(\d[\d,\.]*)\s*([km]?)\+?\s*(?:subscribers?|subs?|followers?)",
+            lower,
+        )
     )
-    if m_range:
-        n1, s1, n2, s2 = m_range.group(1), m_range.group(2), m_range.group(3), m_range.group(4)
-        if not s1 and s2:
-            s1 = s2
-        v1 = _parse_human_number(n1, s1)
-        v2 = _parse_human_number(n2, s2)
-        if v1 is not None and v2 is not None:
-            min_subscribers = min(v1, v2)
-            max_subscribers = max(v1, v2)
+    if range_matches:
+        mins_found: list[int] = []
+        maxs_found: list[int] = []
+        for m_r in range_matches:
+            n1, s1, n2, s2 = m_r.group(1), m_r.group(2), m_r.group(3), m_r.group(4)
+            if not s1 and s2:
+                s1 = s2
+            v1 = _parse_human_number(n1, s1)
+            v2 = _parse_human_number(n2, s2)
+            if v1 is not None and v2 is not None and (v1 >= 100 or v2 >= 100):
+                mins_found.append(min(v1, v2))
+                maxs_found.append(max(v1, v2))
+        if mins_found and maxs_found:
+            min_subscribers = min(mins_found)
+            max_subscribers = max(maxs_found)
     else:
         m_min_sub = re.search(
             r"(?:at\s+least|min(?:imum)?|more\s+than|above|over|>=\s*|>\s*)(\d[\d,\.]*)\s*([km]?)\+?\s*(?:subscribers?|subs?|followers?)",
@@ -221,22 +235,39 @@ def analyze_prompt_deterministically(command: str) -> dict[str, Any]:
     elif "only linkedin" in lower or "linkedin only" in lower:
         platforms = ["linkedin"]
 
-    # 9. Strip filter/range/region clauses cleanly so topic stays tight & searchable
+    # 9. Strip filter/range/region & multi-line brief clauses cleanly so topic stays tight & searchable
     cleaned_for_topic = raw
-    filter_strip_patterns = [
-        r"(?:with|having|under|between|from|within|around)?\s*\d[\d,\.]*\s*[km]?\s*(?:to|and|-|–|—)\s*\d[\d,\.]*\s*[km]?\+?\s*(?:subscribers?|subs?|followers?)",
-        r"\b(?:with|having)?\s*(?:at\s+least|min(?:imum)?|more\s+than|above|over|under|less\s+than|below|up\s+to|max(?:imum)?)\s*\d[\d,\.]*\s*[km]?\+?\s*(?:subscribers?|subs?|followers?|episodes?)\b",
-        r"\b\d[\d,\.]*\s*[km]?\+\s*(?:subscribers?|subs?|followers?|episodes?)\b",
-        r"\b(?:uploaded|posted|active|published|launched|started)\s+(?:in\s+the\s+|within\s+the\s+|at\s+least\s+)?(?:last|past)?\s*\d*\s*(?:days?|weeks?|months?|years?|week|month)\b",
-        r"\b(?:newly\s+launched|established|weekly|bi-?weekly|monthly)\b",
-        r"\b(?:with|and)\s+(?:their\s+)?(?:business\s+emails?|emails?|linkedin(?:\s+profiles?|\s+links?)?|subscribers?|followers?|company\s+profiles?|websites?|contact\s+pages?)\b",
-        r"\b(?:from|on)\s+(?:both\s+)?(?:youtube\s+and\s+linkedin|linkedin\s+and\s+youtube|youtube|linkedin)\b",
-        r"\bin\s+(?:the\s+)?(?:us|usa|uk|united states|united kingdom|india|canada|australia|uae)(?:\s*(?:,|and)\s*(?:the\s+)?(?:us|usa|uk|united states|united kingdom|india|canada|australia|uae))*\b",
-    ]
-    for fp in filter_strip_patterns:
-        cleaned_for_topic = re.sub(fp, " ", cleaned_for_topic, flags=re.IGNORECASE)
-    cleaned_for_topic = re.sub(r"\s+", " ", cleaned_for_topic).strip(" ,.;:-")
-    topic = extract_keyword_from_text(cleaned_for_topic or raw)
+    is_structured_brief = len(raw) > 140 or bool(re.search(r"\b(?:your\s+primary\s+task|for\s+every\s+lead|prioritize\s+channels)\b", lower))
+    if is_structured_brief:
+        if podcast_category == "Real Estate":
+            topic = "Real Estate Podcast"
+        elif podcast_category == "Technology & SaaS":
+            topic = "Tech & SaaS Podcast"
+        elif podcast_category == "Finance & Investing":
+            topic = "Finance Podcast"
+        elif podcast_category == "Marketing & Growth":
+            topic = "Marketing Podcast"
+        elif podcast_category == "Health & Wellness":
+            topic = "Health Podcast"
+        elif "business" in lower or "production" in lower or "creator" in lower:
+            topic = "Business Podcast"
+        else:
+            topic = "Podcast"
+    else:
+        filter_strip_patterns = [
+            r"(?:with|having|under|between|from|within|around)?\s*\d[\d,\.]*\s*[km]?\s*(?:to|and|-|–|—)\s*\d[\d,\.]*\s*[km]?\+?\s*(?:subscribers?|subs?|followers?)",
+            r"\b(?:with|having)?\s*(?:at\s+least|min(?:imum)?|more\s+than|above|over|under|less\s+than|below|up\s+to|max(?:imum)?)\s*\d[\d,\.]*\s*[km]?\+?\s*(?:subscribers?|subs?|followers?|episodes?)\b",
+            r"\b\d[\d,\.]*\s*[km]?\+\s*(?:subscribers?|subs?|followers?|episodes?)\b",
+            r"\b(?:uploaded|posted|active|published|launched|started)\s+(?:in\s+the\s+|within\s+the\s+|at\s+least\s+)?(?:last|past)?\s*\d*\s*(?:days?|weeks?|months?|years?|week|month)\b",
+            r"\b(?:newly\s+launched|established|weekly|bi-?weekly|monthly)\b",
+            r"\b(?:with|and)\s+(?:their\s+)?(?:business\s+emails?|emails?|linkedin(?:\s+profiles?|\s+links?)?|subscribers?|followers?|company\s+profiles?|websites?|contact\s+pages?)\b",
+            r"\b(?:from|on)\s+(?:both\s+)?(?:youtube\s+and\s+linkedin|linkedin\s+and\s+youtube|youtube|linkedin)\b",
+            r"\bin\s+(?:the\s+)?(?:us|usa|uk|united states|united kingdom|india|canada|australia|uae)(?:\s*(?:,|and)\s*(?:the\s+)?(?:us|usa|uk|united states|united kingdom|india|canada|australia|uae))*\b",
+        ]
+        for fp in filter_strip_patterns:
+            cleaned_for_topic = re.sub(fp, " ", cleaned_for_topic, flags=re.IGNORECASE)
+        cleaned_for_topic = re.sub(r"\s+", " ", cleaned_for_topic).strip(" ,.;:-")
+        topic = extract_keyword_from_text(cleaned_for_topic or raw)
 
     # Build intelligent search queries tailored to regions, niche & subscriber scale (saves API/token waste)
     search_queries: list[str] = []
@@ -324,7 +355,7 @@ def extract_keyword_from_text(command: str) -> str:
 
     # 2. Strip leading action triggers
     lead_patterns = [
-        r"^(?:can\s+you\s+)?(?:please\s+)?(?:search|find|look\s+for|research|discover|scrape|get|show\s+me)\s+(?:for\s+)?(?:me\s+)?",
+        r"^(?:can\s+you\s+)?(?:please\s+)?(?:search|find|look\s+for|research|discover|scrape|get|show\s+me)\s+(?:for\s+)?(?:me\s+)?(?:the\s+|some\s+|any\s+)?",
         r"^(?:start\s+automation\s+for|automate\s+search\s+for|run\s+research\s+on)\s+",
         r"^(?:i\s+want\s+to\s+search\s+for|i\s+need\s+to\s+search\s+for|i\s+want\s+to\s+find|i\s+want)\s+",
         r"^(?:can\s+you\s+please\s+find|can\s+you\s+find)\s+",
@@ -394,7 +425,11 @@ class AIPlanner:
         if settings.environment == "test" or not settings.openai_api_key or not settings.openai_api_key.strip():
             return None
         if self._client is None:
-            self._client = AsyncOpenAI(api_key=settings.openai_api_key.strip())
+            self._client = AsyncOpenAI(
+                api_key=settings.openai_api_key.strip(),
+                timeout=6.0,
+                max_retries=1,
+            )
         return self._client
 
     @property

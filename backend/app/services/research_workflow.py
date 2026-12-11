@@ -45,7 +45,7 @@ from app.services.persistence import (
     upsert_quality_assessment,
     upsert_task_lead,
 )
-from app.services.video_quality import _evaluate_relevance, assess_podcast_video, evaluate_lead_quality_and_opportunity
+from app.services.video_quality import _evaluate_relevance, assess_podcast_video, derive_production_requirements, evaluate_lead_quality_and_opportunity
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ class LiveEventBus:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=500)
         self._subscribers.add(q)
         return q
 
@@ -668,6 +668,9 @@ class ResearchWorkflowManager:
             agency_id=agency_id,
         )
 
+        # Commit QA before network awaits so SQLite never holds an open write lock across async calls
+        db.commit()
+
         # Reject early ONLY if content is not a podcast (or explicit captured video frames failed badly)
         if not qa_res.is_podcast or (bool(frames) and qa.qualification_status == "Rejected"):
             upsert_task_lead(
@@ -681,17 +684,6 @@ class ResearchWorkflowManager:
             db.commit()
             await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="Rejected")
             return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Rejected", "is_new": is_new}
-
-        upsert_task_lead(
-            db=db,
-            research_task_id=task_id,
-            linkedin_post_id=post.id,
-            podcast_id=initial_podcast.id,
-            lead_stage="Researching",
-            agency_id=agency_id,
-        )
-        db.commit()
-        await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="Researching")
 
         if is_stopped():
             return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
@@ -722,13 +714,31 @@ class ResearchWorkflowManager:
                 post.post_caption, post.posting_account, comments_text
             )
 
-        # Stage 3: Original Podcast Discovery + Host Identification
-        orig_res = await find_original_podcast(
-            post_data=post_data,
-            ai_entities=ai_entities,
-            browser=active_b if allow_live_browser else None,
-            allow_live_search=allow_live_browser,
-        )
+        # Stage 3: Original Podcast Discovery + Host Identification (bounded timeout)
+        try:
+            orig_res = await asyncio.wait_for(
+                find_original_podcast(
+                    post_data=post_data,
+                    ai_entities=ai_entities,
+                    browser=active_b if allow_live_browser else None,
+                    allow_live_search=allow_live_browser,
+                ),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            from app.services.original_podcast_finder import OriginalPodcastResult
+            orig_res = OriginalPodcastResult(
+                podcast_name=initial_pod_name,
+                episode_title=post_data.get("episode_title"),
+                original_podcast_url=post_data.get("video_url") or post_data.get("post_url"),
+                youtube_channel_name=post.posting_account,
+                youtube_channel_url=post_data.get("youtube_channel_url"),
+                discovery_method="timeout_fallback",
+                confidence_score=55,
+                manual_review_required=True,
+                research_notes="Original podcast lookup timed out; kept discovered source links.",
+                evidence_urls=[u for u in (post_data.get("post_url"), post_data.get("youtube_channel_url")) if u],
+            )
 
         # Enrich YouTube subscriber count, last upload, latest video link, & LinkedIn links if newly resolved
         if (
@@ -775,6 +785,10 @@ class ResearchWorkflowManager:
                     "podcast_category",
                     "channel_country",
                     "channel_country_code",
+                    "videos_last_30d",
+                    "videos_last_60d",
+                    "has_youtube_shorts",
+                    "video_format_types",
                 ):
                     if yt_metrics.get(rk) is not None and not meta_copy.get(rk):
                         meta_copy[rk] = yt_metrics[rk]
@@ -826,12 +840,28 @@ class ResearchWorkflowManager:
                 await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="FilteredOut")
                 return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Rejected", "reason": filter_reason, "is_new": is_new}
 
-        host_res = await identify_podcast_host(
-            post_data=post_data,
-            podcast_name=orig_res.podcast_name,
-            ai_entities=ai_entities,
-            browser=active_b if allow_live_browser else None,
-        )
+        try:
+            host_res = await asyncio.wait_for(
+                identify_podcast_host(
+                    post_data=post_data,
+                    podcast_name=orig_res.podcast_name,
+                    ai_entities=ai_entities,
+                    browser=active_b if allow_live_browser else None,
+                ),
+                timeout=4.5,
+            )
+        except asyncio.TimeoutError:
+            from app.services.host_identifier import HostIdentificationResult
+            host_res = HostIdentificationResult(
+                host_name=det_host or None,
+                host_role="Podcast Host",
+                host_linkedin_url=post_data.get("host_linkedin_url"),
+                associated_company=None,
+                confidence_score=60 if det_host else 25,
+                manual_review_required=not bool(det_host),
+                evidence_urls=[],
+                notes="Host identification timed out; used available metadata.",
+            )
 
         host_person = None
         if host_res.host_name and is_valid_person_name(host_res.host_name, orig_res.podcast_name):
@@ -861,29 +891,38 @@ class ResearchWorkflowManager:
                 research_notes=orig_res.research_notes,
                 agency_id=agency_id,
             )
-            upsert_task_lead(
-                db=db,
-                research_task_id=task_id,
-                linkedin_post_id=post.id,
-                podcast_id=podcast.id,
-                lead_stage="Host Identified",
-                agency_id=agency_id,
-            )
-            db.commit()
-            await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=podcast.id, lead_stage="Host Identified")
+        db.commit()
 
         if is_stopped():
             return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
 
-        # Stage 4: Host Company Research (never invent a company name when none is found)
-        comp_res = await research_host_company(
-            host_name=host_res.host_name,
-            host_linkedin_url=host_res.host_linkedin_url,
-            initial_company_name=host_res.associated_company,
-            post_external_urls=post_data.get("external_urls"),
-            browser=active_b if allow_live_browser else None,
-            allow_live_browser=allow_live_browser,
-        )
+        # Stage 4: Host Company Research (never invent a company name when none is found; bounded 4.5s)
+        try:
+            comp_res = await asyncio.wait_for(
+                research_host_company(
+                    host_name=host_res.host_name,
+                    host_linkedin_url=host_res.host_linkedin_url,
+                    initial_company_name=host_res.associated_company,
+                    post_external_urls=post_data.get("external_urls"),
+                    browser=active_b if allow_live_browser else None,
+                    allow_live_browser=allow_live_browser,
+                    podcast_name=orig_res.podcast_name,
+                ),
+                timeout=4.5,
+            )
+        except asyncio.TimeoutError:
+            from app.services.company_researcher import HostCompanyResearchResult
+            comp_res = HostCompanyResearchResult(
+                company_name=host_res.associated_company,
+                company_linkedin_url=None,
+                official_website=post_data.get("official_website"),
+                company_location=None,
+                host_designation=host_res.host_role,
+                host_linkedin_url=host_res.host_linkedin_url,
+                relationship_status="Unverified",
+                evidence_urls=[],
+                notes="Company lookup timed out; kept available website/company fields.",
+            )
 
         company_obj = None
         effective_company_name = comp_res.company_name
@@ -914,31 +953,28 @@ class ResearchWorkflowManager:
                     evidence_url=comp_res.company_linkedin_url or comp_res.host_linkedin_url,
                     agency_id=agency_id,
                 )
-            upsert_task_lead(
-                db=db,
-                research_task_id=task_id,
-                linkedin_post_id=post.id,
-                podcast_id=initial_podcast.id,
-                lead_stage="Company Found",
-                agency_id=agency_id,
-            )
-            db.commit()
-            await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=initial_podcast.id, lead_stage="Company Found")
+        db.commit()
 
         if is_stopped():
             return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
 
-        # Stage 5: Host Contact Discovery & Cross-Source Verification
-        contacts_found = await discover_host_contacts(
-            post_data=post_data,
-            host_name=host_res.host_name,
-            host_linkedin_url=comp_res.host_linkedin_url or host_res.host_linkedin_url,
-            company_name=comp_res.company_name,
-            official_website=comp_res.official_website,
-            youtube_channel_url=orig_res.youtube_channel_url,
-            browser=active_b if allow_live_browser else None,
-            allow_live_browser=allow_live_browser,
-        )
+        # Stage 5: Host Contact Discovery & Cross-Source Verification (bounded 5.0s)
+        try:
+            contacts_found = await asyncio.wait_for(
+                discover_host_contacts(
+                    post_data=post_data,
+                    host_name=host_res.host_name,
+                    host_linkedin_url=comp_res.host_linkedin_url or host_res.host_linkedin_url,
+                    company_name=comp_res.company_name,
+                    official_website=comp_res.official_website,
+                    youtube_channel_url=orig_res.youtube_channel_url,
+                    browser=active_b if allow_live_browser else None,
+                    allow_live_browser=allow_live_browser,
+                ),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            contacts_found = []
 
         primary_contact = contacts_found[0] if contacts_found else None
         ver = verify_host_and_contact(
@@ -1035,6 +1071,7 @@ class ResearchWorkflowManager:
         final_meta = dict(post.raw_metadata or {})
         li_collected = [u for u in (final_meta.get("linkedin_urls") or []) if u]
         for cand_li in (
+            *(post_data.get("linkedin_urls") or []),
             post.post_url if (post.post_url and "linkedin.com" in post.post_url.lower()) else None,
             comp_res.host_linkedin_url or host_res.host_linkedin_url,
             comp_res.company_linkedin_url,
@@ -1059,11 +1096,23 @@ class ResearchWorkflowManager:
             "consistency_score",
             "launch_stage",
             "podcast_category",
+            "channel_country",
+            "channel_country_code",
+            "videos_last_30d",
+            "videos_last_60d",
+            "has_youtube_shorts",
+            "video_format_types",
         ):
             if post_data.get(rk) is not None and not final_meta.get(rk):
                 final_meta[rk] = post_data[rk]
 
-        eff_host_li = comp_res.host_linkedin_url or host_res.host_linkedin_url
+        eff_host_li = (
+            comp_res.host_linkedin_url
+            or host_res.host_linkedin_url
+            or next((u for u in li_collected if "linkedin.com/in/" in u.lower()), None)
+        )
+        if host_person and not host_person.linkedin_url and eff_host_li:
+            host_person.linkedin_url = eff_host_li
         eff_website = comp_res.official_website or (primary_contact.official_website if primary_contact else None)
         eff_email = primary_contact.email if primary_contact else None
         eff_contact_page = final_meta.get("contact_page") or (primary_contact.contact_page if primary_contact else None)
@@ -1095,6 +1144,13 @@ class ResearchWorkflowManager:
         )
         final_meta["lead_score"] = lead_score
         final_meta["production_opportunity"] = prod_opportunity
+        final_meta["production_requirements"] = derive_production_requirements(
+            has_youtube_shorts=final_meta.get("has_youtube_shorts"),
+            publishing_frequency=final_meta.get("publishing_frequency"),
+            launch_stage=final_meta.get("launch_stage"),
+            video_format_types=final_meta.get("video_format_types"),
+            video_quality=qa.video_quality,
+        )
         post.raw_metadata = final_meta
 
         # Lead-first qualification in Cloud Autonomous Mode (no local frames captured):
@@ -1744,6 +1800,7 @@ class ResearchWorkflowManager:
                                     "first_episode_date", "podcast_launch_date", "latest_episode_date",
                                     "total_episodes", "publishing_frequency", "consistency_score",
                                     "launch_stage", "podcast_category", "channel_country", "channel_country_code",
+                                    "videos_last_30d", "videos_last_60d", "has_youtube_shorts", "video_format_types",
                                 ):
                                     if yt_metrics.get(rk) is not None and not candidate.get(rk):
                                         candidate[rk] = yt_metrics[rk]
@@ -1840,9 +1897,9 @@ class ResearchWorkflowManager:
                         yt_fallback_raw: list[dict[str, Any]] = []
                         try:
                             if "gl" in inspect.signature(search_youtube_http).parameters:
-                                yt_raw = await search_youtube_http(yt_query, max_results=16, sort_by=sort_mode, gl=country_code)
+                                yt_raw = await search_youtube_http(yt_query, max_results=10, sort_by=sort_mode, gl=country_code)
                             else:
-                                yt_raw = await search_youtube_http(yt_query, max_results=16, sort_by=sort_mode)
+                                yt_raw = await search_youtube_http(yt_query, max_results=10, sort_by=sort_mode)
                         except Exception as yt_err:
                             logger.warning("Cloud YouTube HTTP search step error: %s", yt_err)
                         if not yt_raw and settings.environment != "test":

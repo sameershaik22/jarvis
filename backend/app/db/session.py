@@ -4,7 +4,7 @@ import logging
 from typing import Any, Generator
 from urllib.parse import urlparse
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -35,11 +35,22 @@ def build_engine(database_url: str | None = None) -> Engine:
     settings = get_settings()
     normalized = normalize_database_url(database_url if database_url is not None else settings.database_url)
     if normalized.startswith("sqlite"):
-        return create_engine(
+        eng = create_engine(
             normalized,
-            connect_args={"check_same_thread": False},
+            connect_args={"check_same_thread": False, "timeout": 30.0},
             future=True,
         )
+
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_pragmas(dbapi_conn, _conn_record):
+            cur = dbapi_conn.cursor()
+            try:
+                cur.execute("PRAGMA journal_mode=WAL;")
+                cur.execute("PRAGMA busy_timeout=30000;")
+            finally:
+                cur.close()
+
+        return eng
 
     return create_engine(
         normalized,

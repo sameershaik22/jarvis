@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -100,7 +101,7 @@ async def _apollo_person_enrich(
         payload["linkedin_url"] = host_linkedin_url
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=4.5) as client:
             resp = await client.post(
                 "https://api.apollo.io/api/v1/people/match",
                 headers={
@@ -299,6 +300,54 @@ async def discover_host_contacts(
                     )
                 )
 
+    # Priority 2c: Fast Cross-Source Apple Podcasts / RSS Lookup by show name (extracts <itunes:email>, owner, website, LinkedIn)
+    pod_name = post_data.get("podcast_name") or post_data.get("posting_account")
+    if (
+        not discovered
+        and pod_name
+        and not post_data.get("rss_emails")
+        and get_settings().environment != "test"
+    ):
+        try:
+            from app.services.page_extractor import search_itunes_podcasts
+            clean_pod_q = re.sub(r"\s+(?:Podcast\s+Channel|Channel)$", "", str(pod_name), flags=re.IGNORECASE).strip()
+            if clean_pod_q and len(clean_pod_q) >= 3:
+                it_hits = await search_itunes_podcasts(clean_pod_q, max_results=2)
+                for hit in it_hits:
+                    hit_name = (hit.get("podcast_name") or "").lower()
+                    if clean_pod_q.lower()[:10] not in hit_name and hit_name[:10] not in clean_pod_q.lower():
+                        continue
+                    if not official_website and hit.get("official_website") and is_safe_company_website(hit["official_website"]):
+                        official_website = hit["official_website"]
+                    if hit.get("linkedin_urls"):
+                        post_data["linkedin_urls"] = list(dict.fromkeys([*(post_data.get("linkedin_urls") or []), *hit["linkedin_urls"]]))
+                    if not post_data.get("rss_host_name") and hit.get("rss_host_name"):
+                        post_data["rss_host_name"] = hit["rss_host_name"]
+                    for email in hit.get("rss_emails") or []:
+                        if email not in seen_emails:
+                            seen_emails.add(email)
+                            cat = categorize_email(email, host_name or hit.get("rss_host_name"), "Podcast RSS")
+                            discovered.append(
+                                DiscoveredContact(
+                                    email=email,
+                                    email_category=cat,
+                                    phone=None,
+                                    official_website=official_website,
+                                    contact_page=None,
+                                    source_type="Podcast RSS",
+                                    source_url=hit.get("post_url") or post_data.get("post_url"),
+                                    discovery_method="cross_source_itunes_rss_lookup",
+                                    verification_status="Partially Verified",
+                                    confidence_score=80,
+                                    notes="Discovered from Apple Podcasts / public RSS <itunes:email> metadata.",
+                                    discovered_host=hit.get("rss_host_name"),
+                                )
+                            )
+                    if discovered:
+                        break
+        except Exception as rss_exc:
+            logger.debug("Cross-source Apple RSS lookup notice: %s", rss_exc)
+
     # Check official company website /, /contact, /contact-us, /about
     if not official_website and post_data.get("official_website") and is_safe_company_website(post_data.get("official_website")):
         official_website = post_data["official_website"]
@@ -306,7 +355,7 @@ async def discover_host_contacts(
     if not discovered and official_website and is_safe_company_website(official_website) and get_settings().environment != "test":
         base_web = official_website.rstrip("/") + "/"
         candidate_pages = [
-            u for u in (urljoin(base_web, "contact"), urljoin(base_web, "contact-us"), official_website)
+            u for u in (urljoin(base_web, "contact"), urljoin(base_web, "contact-us"), urljoin(base_web, "about"), official_website)
             if is_safe_company_website(u)
         ]
         page_texts: list[tuple[str, str]] = []
@@ -325,7 +374,22 @@ async def discover_host_contacts(
                     resp = await client.get(url)
                     if resp.status_code == 200:
                         from bs4 import BeautifulSoup
-                        txt = BeautifulSoup(resp.text, "lxml").get_text(" ", strip=True)
+                        soup_w = BeautifulSoup(resp.text, "lxml")
+                        mailto_emails: list[str] = []
+                        found_li: list[str] = []
+                        for a_tag in soup_w.find_all("a", href=True):
+                            h_val = str(a_tag["href"]).strip()
+                            if h_val.lower().startswith("mailto:"):
+                                mailto_emails.append(h_val.split(":", 1)[1].split("?")[0].strip())
+                            elif "linkedin.com/" in h_val.lower():
+                                cu = canonicalize_url(h_val)
+                                if cu and cu not in found_li:
+                                    found_li.append(cu)
+                        if found_li:
+                            post_data["linkedin_urls"] = list(dict.fromkeys([*(post_data.get("linkedin_urls") or []), *found_li]))
+                        txt = soup_w.get_text(" ", strip=True)
+                        if mailto_emails:
+                            txt = f"{' '.join(mailto_emails)} {txt}".strip()
                         return (url, txt) if txt else None
                 except Exception:
                     return None
@@ -371,13 +435,12 @@ async def discover_host_contacts(
                 if not d.official_website:
                     d.official_website = official_website
 
-    # Check Tavily public web search once for host/podcast contact or booking email (conserves API quota)
-    pod_name = post_data.get("podcast_name") or post_data.get("posting_account")
+    # Check Serper/Tavily public web search once for host/podcast contact or booking email (high-hit syntax)
     if not discovered and (host_name or pod_name):
         q_target = (
-            f'"{host_name}" {company_name or pod_name or "podcast"} contact email'
+            f'"{host_name}" {company_name or pod_name or "podcast"} email OR "@"'
             if host_name
-            else f'"{pod_name}" podcast contact email inquiries'
+            else f'"{pod_name}" podcast email OR contact'
         )
         try:
             t_res = await search_tavily(q_target, max_results=3)
