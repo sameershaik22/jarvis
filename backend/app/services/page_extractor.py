@@ -409,13 +409,14 @@ def build_linkedin_video_search_url(keyword: str = "Real Estate Podcast") -> str
     )
 
 
-def build_youtube_search_url(query: str, sort_by: str = "relevance") -> str:
+def build_youtube_search_url(query: str, sort_by: str = "relevance", gl: str = "US") -> str:
     sp_param = ""
     if sort_by == "recent":
         sp_param = "&sp=CAI%253D"
     elif sort_by == "channel":
         sp_param = "&sp=EgIQAg%253D%253D"
-    return f"https://www.youtube.com/results?search_query={quote_plus(query.strip())}{sp_param}"
+    gl_code = (gl or "US").strip().upper()
+    return f"https://www.youtube.com/results?search_query={quote_plus(query.strip())}{sp_param}&gl={gl_code}"
 
 
 def build_google_search_url(query: str) -> str:
@@ -754,7 +755,7 @@ def parse_youtube_search_results_from_html(html: str) -> list[dict[str, Any]]:
     return results
 
 
-async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = "relevance") -> list[dict[str, Any]]:
+async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = "relevance", gl: str = "US") -> list[dict[str, Any]]:
     """Fast, low-memory direct YouTube search via InnerTube JSON API and HTTP fallback.
 
     Works reliably across cloud datacenter IPs without headless Chromium.
@@ -763,6 +764,7 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
     if not cleaned_q:
         return []
 
+    gl_code = (gl or "US").strip().upper()
     # 1. Try YouTube InnerTube JSON API directly (bypasses HTML consent interstitials)
     innertube_payload: dict[str, Any] = {
         "context": {
@@ -770,7 +772,7 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
                 "clientName": "WEB",
                 "clientVersion": "2.20240401.00.00",
                 "hl": "en",
-                "gl": "US",
+                "gl": gl_code,
             }
         },
         "query": cleaned_q,
@@ -809,7 +811,7 @@ async def search_youtube_http(query: str, max_results: int = 16, sort_by: str = 
         sp_param = "&sp=CAI%253D"
     elif sort_by == "channel":
         sp_param = "&sp=EgIQAg%253D%253D"
-    url = f"https://www.youtube.com/results?search_query={encoded}{sp_param}"
+    url = f"https://www.youtube.com/results?search_query={encoded}{sp_param}&gl={gl_code}"
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(url)
@@ -847,16 +849,16 @@ async def _fetch_podcast_rss_metadata(client: httpx.AsyncClient, feed_url: str) 
     try:
         chunks: list[str] = []
         total_len = 0
-        async with client.stream("GET", feed_url, timeout=6.0) as resp:
+        async with client.stream("GET", feed_url, timeout=4.0) as resp:
             if resp.status_code != 200:
                 return meta
             async for chunk in resp.aiter_text():
                 chunks.append(chunk)
                 total_len += len(chunk)
-                if total_len >= 450000:
+                if total_len >= 160000:
                     break
-        xml_chunk = "".join(chunks)[:480000]
-        truncated_feed = total_len >= 450000 and "</rss>" not in xml_chunk.lower()
+        xml_chunk = "".join(chunks)[:180000]
+        truncated_feed = total_len >= 160000 and "</rss>" not in xml_chunk.lower()
         item_idx = xml_chunk.find("<item")
         channel_xml = xml_chunk[:item_idx] if item_idx != -1 else xml_chunk
         first_item_xml = ""
@@ -1370,91 +1372,116 @@ async def fetch_youtube_channel_metrics(
     total_videos_hint: int | None = None
 
     try:
-        async with httpx.AsyncClient(timeout=5.5, follow_redirects=True, headers=headers) as client:
-            for suffix in ("/videos", "/about"):
-                try:
-                    resp = await client.get(clean_base + suffix)
-                    if resp.status_code != 200 or ("ytInitialData" not in resp.text and "subscriberCount" not in resp.text):
-                        continue
-                    parsed = parse_youtube_about_from_html(resp.text, clean_base)
-                    if parsed.get("subscriber_count") and not out["subscriber_count"]:
+        async with httpx.AsyncClient(timeout=3.5, follow_redirects=True, headers=headers) as client:
+            # 1. Fetch /videos first (gives subscriber count, latest video, and recent video dates)
+            try:
+                resp_v = await client.get(clean_base + "/videos")
+                if resp_v.status_code == 200 and ("ytInitialData" in resp_v.text or "subscriberCount" in resp_v.text):
+                    parsed = parse_youtube_about_from_html(resp_v.text, clean_base)
+                    if parsed.get("subscriber_count"):
                         out["subscriber_count"] = parsed["subscriber_count"]
-                    if parsed.get("channel_id") and not out["channel_id"]:
+                    if parsed.get("channel_id"):
                         out["channel_id"] = parsed["channel_id"]
-                    if parsed.get("channel_country") and not out["channel_country"]:
+                    if parsed.get("channel_country"):
                         out["channel_country"] = parsed["channel_country"]
-                    if parsed.get("channel_country_code") and not out["channel_country_code"]:
+                    if parsed.get("channel_country_code"):
                         out["channel_country_code"] = parsed["channel_country_code"]
                     if parsed.get("latest_video_url") and not out["latest_video_url"]:
                         out["latest_video_url"] = parsed["latest_video_url"]
-                    if parsed.get("latest_episode_title") and not out["latest_episode_title"]:
+                    if parsed.get("latest_episode_title"):
                         out["latest_episode_title"] = parsed["latest_episode_title"]
-                    if parsed.get("last_upload_at") and not out["last_upload_at"]:
+                    if parsed.get("last_upload_at"):
                         out["last_upload_at"] = parsed["last_upload_at"]
                         out["last_upload_label"] = parsed.get("last_upload_label")
                         out["last_upload_age_days"] = parsed.get("last_upload_age_days")
                     if parsed.get("episode_dates"):
                         collected_dates.extend(parsed["episode_dates"])
                     if parsed.get("total_videos_hint"):
-                        total_videos_hint = max(total_videos_hint or 0, int(parsed["total_videos_hint"]))
+                        total_videos_hint = int(parsed["total_videos_hint"])
                     if parsed.get("has_podcasts_tab") or "podcast" in (parsed.get("channel_name") or "").lower():
                         out["is_podcast_channel"] = True
-                    for em in parsed.get("emails", []):
-                        if em not in out["emails"]:
-                            out["emails"].append(em)
-                    for w in parsed.get("websites", []):
-                        if w not in out["websites"]:
-                            out["websites"].append(w)
-                    for lu in parsed.get("linkedin_urls", []):
-                        if lu not in out["linkedin_urls"]:
-                            out["linkedin_urls"].append(lu)
-                    if parsed.get("host_candidate") and not out["host_candidate"]:
+                    out["emails"] = list(dict.fromkeys(parsed.get("emails", [])))
+                    out["websites"] = list(dict.fromkeys(parsed.get("websites", [])))
+                    out["linkedin_urls"] = list(dict.fromkeys(parsed.get("linkedin_urls", [])))
+                    if parsed.get("host_candidate"):
                         out["host_candidate"] = parsed["host_candidate"]
-                    if suffix == "/videos" and out["subscriber_count"] and out["last_upload_at"] and (out["emails"] or out["linkedin_urls"]):
-                        break
-                except Exception:
-                    continue
+            except Exception:
+                pass
 
-            # Query lightweight YouTube RSS Atom feed (gives exact ISO timestamps for newest 15 videos!)
-            if out["channel_id"]:
+            # 2. Fetch /about, feeds/videos.xml, & watch details CONCURRENTLY only for missing fields
+            async def _fetch_about():
+                if out["subscriber_count"] and out["channel_country_code"] and (out["emails"] or out["linkedin_urls"]):
+                    return None
                 try:
-                    feed_resp = await client.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={out['channel_id']}")
-                    if feed_resp.status_code == 200 and "<entry>" in feed_resp.text:
-                        entries = feed_resp.text.split("<entry>")[1:]
-                        for idx, entry in enumerate(entries[:15]):
-                            m_pub = re.search(r"<published>(.*?)</published>", entry)
-                            if m_pub:
-                                pub_dt, pub_lbl, pub_age = parse_upload_date(m_pub.group(1).strip())
-                                if pub_dt:
-                                    collected_dates.append(pub_dt)
-                                if idx == 0 and not out["last_upload_at"]:
-                                    out["last_upload_at"] = pub_dt
-                                    out["last_upload_label"] = pub_lbl
-                                    out["last_upload_age_days"] = pub_age
-                            if idx == 0:
-                                m_vid_link = re.search(r'<link[^>]+href="(https://www\.youtube\.com/watch\?v=[^"]+)"', entry)
-                                if m_vid_link and not out["latest_video_url"]:
-                                    out["latest_video_url"] = canonicalize_url(m_vid_link.group(1))
-                                m_title = re.search(r"<title>(.*?)</title>", entry)
-                                if m_title and not out["latest_episode_title"]:
-                                    out["latest_episode_title"] = html_lib.unescape(m_title.group(1).strip())
+                    r = await client.get(clean_base + "/about")
+                    if r.status_code == 200 and ("ytInitialData" in r.text or "subscriberCount" in r.text):
+                        return parse_youtube_about_from_html(r.text, clean_base)
                 except Exception:
-                    pass
+                    return None
+                return None
 
-            if len(collected_dates) >= 3:
-                out["is_podcast_channel"] = True
+            async def _fetch_atom():
+                if not out["channel_id"]:
+                    return None
+                try:
+                    fr = await client.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={out['channel_id']}")
+                    return fr.text if fr.status_code == 200 and "<entry>" in fr.text else None
+                except Exception:
+                    return None
 
-            if collected_dates or total_videos_hint:
-                pub_metrics = compute_publishing_metrics(
-                    collected_dates,
-                    reported_total=total_videos_hint,
-                    is_partial_window=bool(total_videos_hint and total_videos_hint > len(collected_dates)),
-                )
-                out.update(pub_metrics)
+            async def _fetch_watch():
+                if not out["latest_video_url"] or (out["emails"] and out["linkedin_urls"] and out["websites"]):
+                    return None
+                return await fetch_youtube_video_details(out["latest_video_url"])
 
-            # Enrich from latest video watch page if emails or LinkedIn links are still missing
-            if (out["latest_video_url"] and (not out["emails"] or not out["linkedin_urls"] or not out["websites"])):
-                v_details = await fetch_youtube_video_details(out["latest_video_url"])
+            about_res, atom_xml, v_details = await asyncio.gather(
+                _fetch_about(), _fetch_atom(), _fetch_watch(), return_exceptions=True
+            )
+
+            if isinstance(about_res, dict):
+                if about_res.get("subscriber_count") and not out["subscriber_count"]:
+                    out["subscriber_count"] = about_res["subscriber_count"]
+                if about_res.get("channel_id") and not out["channel_id"]:
+                    out["channel_id"] = about_res["channel_id"]
+                if about_res.get("channel_country") and not out["channel_country"]:
+                    out["channel_country"] = about_res["channel_country"]
+                if about_res.get("channel_country_code") and not out["channel_country_code"]:
+                    out["channel_country_code"] = about_res["channel_country_code"]
+                if about_res.get("total_videos_hint"):
+                    total_videos_hint = max(total_videos_hint or 0, int(about_res["total_videos_hint"]))
+                for em in about_res.get("emails", []):
+                    if em not in out["emails"]:
+                        out["emails"].append(em)
+                for w in about_res.get("websites", []):
+                    if w not in out["websites"]:
+                        out["websites"].append(w)
+                for lu in about_res.get("linkedin_urls", []):
+                    if lu not in out["linkedin_urls"]:
+                        out["linkedin_urls"].append(lu)
+                if about_res.get("host_candidate") and not out["host_candidate"]:
+                    out["host_candidate"] = about_res["host_candidate"]
+
+            if isinstance(atom_xml, str):
+                entries = atom_xml.split("<entry>")[1:]
+                for idx, entry in enumerate(entries[:15]):
+                    m_pub = re.search(r"<published>(.*?)</published>", entry)
+                    if m_pub:
+                        pub_dt, pub_lbl, pub_age = parse_upload_date(m_pub.group(1).strip())
+                        if pub_dt:
+                            collected_dates.append(pub_dt)
+                        if idx == 0 and not out["last_upload_at"]:
+                            out["last_upload_at"] = pub_dt
+                            out["last_upload_label"] = pub_lbl
+                            out["last_upload_age_days"] = pub_age
+                    if idx == 0:
+                        m_vid_link = re.search(r'<link[^>]+href="(https://www\.youtube\.com/watch\?v=[^"]+)"', entry)
+                        if m_vid_link and not out["latest_video_url"]:
+                            out["latest_video_url"] = canonicalize_url(m_vid_link.group(1))
+                        m_title = re.search(r"<title>(.*?)</title>", entry)
+                        if m_title and not out["latest_episode_title"]:
+                            out["latest_episode_title"] = html_lib.unescape(m_title.group(1).strip())
+
+            if isinstance(v_details, dict):
                 for em in v_details.get("emails", []):
                     if em not in out["emails"]:
                         out["emails"].append(em)
@@ -1470,6 +1497,17 @@ async def fetch_youtube_channel_metrics(
                     out["podcast_category"] = v_details["podcast_category"]
                 if v_details.get("subscriber_count") and not out["subscriber_count"]:
                     out["subscriber_count"] = v_details["subscriber_count"]
+
+            if len(collected_dates) >= 3:
+                out["is_podcast_channel"] = True
+
+            if collected_dates or total_videos_hint:
+                pub_metrics = compute_publishing_metrics(
+                    collected_dates,
+                    reported_total=total_videos_hint,
+                    is_partial_window=bool(total_videos_hint and total_videos_hint > len(collected_dates)),
+                )
+                out.update(pub_metrics)
     except Exception as exc:
         logger.debug("fetch_youtube_channel_metrics notice for '%s': %s", channel_url, exc)
     return out

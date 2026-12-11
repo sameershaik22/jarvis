@@ -238,25 +238,39 @@ def analyze_prompt_deterministically(command: str) -> dict[str, Any]:
     cleaned_for_topic = re.sub(r"\s+", " ", cleaned_for_topic).strip(" ,.;:-")
     topic = extract_keyword_from_text(cleaned_for_topic or raw)
 
-    # Build intelligent search queries tailored to regions & topic (instead of literal filter noise)
+    # Build intelligent search queries tailored to regions, niche & subscriber scale (saves API/token waste)
     search_queries: list[str] = []
     is_generic_podcast = topic.lower() in ("podcast", "podcasts", "general podcast")
     active_regs = region_labels if region_labels else ["US"]
-    if is_generic_podcast:
-        for reg in active_regs:
-            search_queries.extend([
-                f"{reg} business founder podcast channel",
-                f"{reg} entrepreneurship marketing podcast",
-                f"{reg} tech SaaS podcast interview",
-                f"{reg} real estate investing podcast",
-            ])
-    else:
-        for reg in active_regs:
-            if explicit_regions:
-                search_queries.append(f"{topic} {reg}")
-                search_queries.append(f"{topic} {reg} host interview")
+    is_small_scale = max_subscribers is not None and max_subscribers <= 100000
+    scale_terms = ["indie", "small business", "boutique", "growing"] if is_small_scale else ["business founder", "entrepreneurship", "tech SaaS"]
+    for reg in active_regs:
+        reg_alt = "British" if reg == "UK" else reg
+        if is_generic_podcast:
+            if is_small_scale:
+                search_queries.extend([
+                    f"{reg} indie podcast host",
+                    f"{reg_alt} small business podcast channel",
+                    f"{reg} startup founder podcast interview",
+                    f"{reg} niche podcast episode",
+                ])
             else:
-                search_queries.append(topic)
+                search_queries.extend([
+                    f"{reg} business founder podcast channel",
+                    f"{reg} entrepreneurship marketing podcast",
+                    f"{reg} tech SaaS podcast interview",
+                    f"{reg} real estate investing podcast",
+                ])
+        else:
+            if explicit_regions:
+                if is_small_scale:
+                    search_queries.append(f"{reg} indie {topic}")
+                    search_queries.append(f"{reg_alt} {topic} host interview")
+                else:
+                    search_queries.append(f"{topic} {reg}")
+                    search_queries.append(f"{topic} {reg} host interview")
+            else:
+                search_queries.append(f"indie {topic}" if is_small_scale else topic)
                 search_queries.append(f"{topic} host interview")
                 search_queries.append(f"{topic} founder")
     search_queries = list(dict.fromkeys(search_queries))[:6]
@@ -444,6 +458,20 @@ class AIPlanner:
             return {
                 "intent": "out_of_scope",
                 "summary": "This request includes functionality outside Jarvis AI v1 scope (strictly podcast discovery & podcast-host research, no guest prospecting or automated messaging).",
+            }
+
+        # Fast deterministic path for explicit podcast research prompts (avoids wasting LLM tokens)
+        if any(w in lower for w in ("podcast", "poadcast", "subscribe", "subscriper", "youtuber", "youtube")) and not any(
+            v in lower for v in ("verify ", "check youtube email")
+        ):
+            prompt_plan = analyze_prompt_deterministically(command)
+            keyword = prompt_plan.get("topic") or extract_keyword_from_text(command)
+            return {
+                "intent": "start_research",
+                "keyword": keyword,
+                "max_posts": get_settings().max_posts_per_run,
+                "prompt_plan": prompt_plan,
+                "summary": prompt_plan.get("summary") or f"Run Podcast Lead Discovery & Contact Research for '{keyword}'.",
             }
 
         prompt = (
@@ -673,6 +701,18 @@ class AIPlanner:
         self, caption: str, posting_account: str, comments_text: str = ""
     ) -> dict[str, Any] | None:
         """Use Gemini or OpenAI reasoning to distinguish podcast name, episode title, and HOST (not guest)."""
+        # Fast deterministic path for explicit podcast research prompts (avoids wasting LLM tokens)
+        if any(w in lower for w in ("podcast", "poadcast", "subscribe", "subscriper", "youtuber", "youtube")):
+            prompt_plan = analyze_prompt_deterministically(command)
+            keyword = prompt_plan.get("topic") or extract_keyword_from_text(command)
+            return {
+                "intent": "start_research",
+                "keyword": keyword,
+                "max_posts": get_settings().max_posts_per_run,
+                "prompt_plan": prompt_plan,
+                "summary": prompt_plan.get("summary") or f"Run Podcast Lead Discovery & Contact Research for '{keyword}'.",
+            }
+
         prompt = (
             "Identify ONLY the podcast show name, episode title, and the PODCAST HOST (not the guest or interviewee). "
             "If uncertain who the host is, set host_name to null and needs_manual_review to true. Never guess. "

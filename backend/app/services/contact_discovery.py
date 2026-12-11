@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -214,8 +215,9 @@ async def discover_host_contacts(
                         )
                     )
 
-    # Priority 2: Original YouTube channel About section (MANDATORY when no suitable email found yet!)
-    if not discovered and youtube_channel_url:
+    # Priority 2: Original YouTube channel About section (skip redundant HTTP call if batch metrics already checked it)
+    skip_yt_http = (not allow_live_browser) and bool(post_data.get("_yt_metrics_checked"))
+    if not discovered and youtube_channel_url and not skip_yt_http:
         yt_html = None
         if allow_live_browser and browser is not None and getattr(browser, "is_active", False):
             for yt_target in (youtube_channel_url.rstrip("/") + "/about", youtube_channel_url.rstrip("/")):
@@ -271,7 +273,7 @@ async def discover_host_contacts(
     vid_url = post_data.get("video_url") or (
         post_data.get("post_url") if (post_data.get("post_url") and "watch?v=" in str(post_data.get("post_url"))) else None
     )
-    if not discovered and vid_url and get_settings().environment != "test":
+    if not discovered and vid_url and not skip_yt_http and get_settings().environment != "test":
         v_det = await fetch_youtube_video_details(vid_url)
         discovered_host = v_det.get("host_candidate")
         if v_det.get("websites") and not official_website:
@@ -301,61 +303,66 @@ async def discover_host_contacts(
     if not official_website and post_data.get("official_website") and is_safe_company_website(post_data.get("official_website")):
         official_website = post_data["official_website"]
 
-    if official_website and is_safe_company_website(official_website) and get_settings().environment != "test":
+    if not discovered and official_website and is_safe_company_website(official_website) and get_settings().environment != "test":
         base_web = official_website.rstrip("/") + "/"
         candidate_pages = [
-            urljoin(base_web, "contact"),
-            urljoin(base_web, "contact-us"),
-            official_website,
-            urljoin(base_web, "about"),
+            u for u in (urljoin(base_web, "contact"), urljoin(base_web, "contact-us"), official_website)
+            if is_safe_company_website(u)
         ]
-        for candidate_url in candidate_pages:
-            if not is_safe_company_website(candidate_url):
-                continue
-            txt = None
-            if allow_live_browser and browser is not None and getattr(browser, "is_active", False):
+        page_texts: list[tuple[str, str]] = []
+        if allow_live_browser and browser is not None and getattr(browser, "is_active", False):
+            for candidate_url in candidate_pages:
                 web_res = await browser.open_url(candidate_url, screenshot_label="official_site_contact")
                 if web_res.success and (not web_res.gate or not web_res.gate.restricted):
                     txt = await browser.read_visible_text(10000)
-            else:
+                    if txt:
+                        page_texts.append((candidate_url, txt))
+                        if extract_emails_from_text(txt):
+                            break
+        elif candidate_pages:
+            async def _fetch_site_text(client: httpx.AsyncClient, url: str) -> tuple[str, str] | None:
                 try:
-                    async with httpx.AsyncClient(timeout=3.5, follow_redirects=True) as client:
-                        resp = await client.get(candidate_url)
-                        if resp.status_code == 200:
-                            from bs4 import BeautifulSoup
-                            s = BeautifulSoup(resp.text, "lxml")
-                            txt = s.get_text(" ", strip=True)
+                    resp = await client.get(url)
+                    if resp.status_code == 200:
+                        from bs4 import BeautifulSoup
+                        txt = BeautifulSoup(resp.text, "lxml").get_text(" ", strip=True)
+                        return (url, txt) if txt else None
                 except Exception:
-                    txt = None
+                    return None
+                return None
 
-            if txt:
-                if "contact" in candidate_url.lower() and not resolved_contact_page:
-                    resolved_contact_page = canonicalize_url(candidate_url)
-                emails = extract_emails_from_text(txt)
-                phones = extract_phones_from_text(txt)
-                if emails and not discovered:
-                    for email in emails[:2]:
-                        if email not in seen_emails:
-                            seen_emails.add(email)
-                            cat = categorize_email(email, host_name, "Official Website")
-                            discovered.append(
-                                DiscoveredContact(
-                                    email=email,
-                                    email_category=cat,
-                                    phone=phones[0] if phones else None,
-                                    official_website=official_website,
-                                    contact_page=resolved_contact_page or canonicalize_url(candidate_url),
-                                    source_type="Official Website",
-                                    source_url=canonicalize_url(candidate_url),
-                                    discovery_method="company_website_contact_page",
-                                    verification_status="Partially Verified",
-                                    confidence_score=74,
-                                    notes="Extracted from official host/company website.",
-                                )
+            async with httpx.AsyncClient(timeout=2.5, follow_redirects=True) as client:
+                fetched = await asyncio.gather(*(_fetch_site_text(client, u) for u in candidate_pages), return_exceptions=True)
+            for item in fetched:
+                if isinstance(item, tuple):
+                    page_texts.append(item)
+
+        for candidate_url, txt in page_texts:
+            if "contact" in candidate_url.lower() and not resolved_contact_page:
+                resolved_contact_page = canonicalize_url(candidate_url)
+            emails = extract_emails_from_text(txt)
+            phones = extract_phones_from_text(txt)
+            if emails and not discovered:
+                for email in emails[:2]:
+                    if email not in seen_emails:
+                        seen_emails.add(email)
+                        cat = categorize_email(email, host_name, "Official Website")
+                        discovered.append(
+                            DiscoveredContact(
+                                email=email,
+                                email_category=cat,
+                                phone=phones[0] if phones else None,
+                                official_website=official_website,
+                                contact_page=resolved_contact_page or canonicalize_url(candidate_url),
+                                source_type="Official Website",
+                                source_url=canonicalize_url(candidate_url),
+                                discovery_method="company_website_contact_page",
+                                verification_status="Partially Verified",
+                                confidence_score=74,
+                                notes="Extracted from official host/company website.",
                             )
-                    break
-                if resolved_contact_page and discovered:
-                    break
+                        )
+                break
 
         if resolved_contact_page:
             for d in discovered:
@@ -364,46 +371,23 @@ async def discover_host_contacts(
                 if not d.official_website:
                     d.official_website = official_website
 
-    # Check Tavily public web search for host/podcast contact or website
-    if not discovered and host_name:
-        t_res = await search_tavily(f"{host_name} {company_name or 'podcast'} contact email", max_results=3)
-        for r in t_res:
-            content = (r.get("content") or "") + " " + (r.get("title") or "")
-            emails = extract_emails_from_text(content)
-            for email in emails:
-                if email not in seen_emails:
-                    seen_emails.add(email)
-                    cat = categorize_email(email, host_name, "Official Website")
-                    discovered.append(
-                        DiscoveredContact(
-                            email=email,
-                            email_category=cat,
-                            phone=None,
-                            official_website=official_website or r.get("url"),
-                            contact_page=r.get("url"),
-                            source_type="Official Website",
-                            source_url=r.get("url"),
-                            discovery_method="public_web_search_snippet",
-                            verification_status="Partially Verified",
-                            confidence_score=70,
-                            notes=f"Discovered via public web search: {r.get('url')}",
-                        )
-                    )
-            if discovered:
-                break
-
-    # Also check Tavily for podcast channel contact / booking email
+    # Check Tavily public web search once for host/podcast contact or booking email (conserves API quota)
     pod_name = post_data.get("podcast_name") or post_data.get("posting_account")
-    if not discovered and pod_name:
+    if not discovered and (host_name or pod_name):
+        q_target = (
+            f'"{host_name}" {company_name or pod_name or "podcast"} contact email'
+            if host_name
+            else f'"{pod_name}" podcast contact email inquiries'
+        )
         try:
-            t_res_pod = await search_tavily(f'"{pod_name}" podcast contact email inquiries', max_results=3)
-            for r in t_res_pod:
+            t_res = await search_tavily(q_target, max_results=3)
+            for r in t_res:
                 content = (r.get("content") or "") + " " + (r.get("title") or "")
                 emails = extract_emails_from_text(content)
                 for email in emails:
                     if email not in seen_emails:
                         seen_emails.add(email)
-                        cat = categorize_email(email, host_name or pod_name, "YouTube About")
+                        cat = categorize_email(email, host_name or pod_name, "Official Website" if host_name else "YouTube About")
                         discovered.append(
                             DiscoveredContact(
                                 email=email,
@@ -411,12 +395,12 @@ async def discover_host_contacts(
                                 phone=None,
                                 official_website=official_website or r.get("url"),
                                 contact_page=r.get("url"),
-                                source_type="YouTube About",
+                                source_type="Official Website" if host_name else "YouTube About",
                                 source_url=r.get("url"),
-                                discovery_method="public_podcast_inquiry_search",
+                                discovery_method="public_web_search_snippet" if host_name else "public_podcast_inquiry_search",
                                 verification_status="Partially Verified",
                                 confidence_score=72,
-                                notes=f"Discovered via podcast inquiry search for '{pod_name}'",
+                                notes=f"Discovered via public web search: {r.get('url')}",
                             )
                         )
                 if discovered:

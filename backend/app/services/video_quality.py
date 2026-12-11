@@ -90,6 +90,7 @@ def _evaluate_relevance(caption: str, keyword: str | None = None) -> tuple[bool,
         topic_terms = (
             "real estate",
             "realtor",
+            "realty",
             "brokerage",
             "property",
             "multifamily",
@@ -103,13 +104,18 @@ def _evaluate_relevance(caption: str, keyword: str | None = None) -> tuple[bool,
         )
         is_topic_match = any(t in lower for t in topic_terms)
     else:
+        short_niches = {"ai", "hr", "it", "ev", "vr", "ar", "pr"}
+        stop_words = {"podcast", "podcasts", "show", "shows", "the", "for", "and", "with", "search", "find", "top", "best"}
         kw_tokens = [
             tok
             for tok in re.findall(r"[a-z0-9]+", kw_raw)
-            if len(tok) >= 3 and tok not in ("podcast", "podcasts", "show", "shows", "the", "for", "and", "with", "search")
+            if (len(tok) >= 3 or tok in short_niches) and tok not in stop_words
         ]
         if kw_tokens:
-            is_topic_match = any(t in lower for t in kw_tokens)
+            is_topic_match = any(
+                (re.search(rf"\b{re.escape(t)}\b", lower) is not None) if len(t) <= 3 else (t in lower)
+                for t in kw_tokens
+            )
         else:
             is_topic_match = True
 

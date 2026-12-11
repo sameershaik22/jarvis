@@ -691,3 +691,86 @@ async def test_multi_country_and_subscriber_range_prompt_filtering(async_client)
             assert matched["host_full_name"] == "Oliver Grant"
         finally:
             await async_client.post(f"/api/v1/agent/stop?task_id={tid}")
+
+
+@pytest.mark.asyncio
+async def test_invalid_non_podcast_leads_removed_and_deterministic_host_skips_llm(async_client):
+    """Non-podcast / off-topic candidates should be excluded from task leads and deterministic hosts skip extra LLM waits."""
+    from datetime import datetime, timedelta, timezone
+
+    async def fake_yt_mixed(query: str, max_results: int = 16, sort_by: str = "recent"):
+        return [
+            {
+                "video_id": "junk111",
+                "video_url": "https://www.youtube.com/watch?v=junk111",
+                "title": "Top 10 House Tours Gameplay #shorts",
+                "channel_name": "Random Clips Channel",
+                "channel_url": "https://www.youtube.com/@randomclipsdemo",
+                "published_label": "1 day ago",
+                "published_at": datetime.now(timezone.utc) - timedelta(days=1),
+                "age_days": 1,
+                "subscriber_count": "25K",
+                "duration_label": "0:45",
+            },
+            {
+                "video_id": "offtopic333",
+                "video_url": "https://www.youtube.com/watch?v=offtopic333",
+                "title": "Standup Comedy Clips Podcast Ep 90",
+                "channel_name": "Late Night Comedy Podcast",
+                "channel_url": "https://www.youtube.com/@comedyshowdemo",
+                "published_label": "1 day ago",
+                "published_at": datetime.now(timezone.utc) - timedelta(days=1),
+                "age_days": 1,
+                "subscriber_count": "45K",
+                "channel_country_code": "US",
+                "duration_label": "35:00",
+            },
+            {
+                "video_id": "good222",
+                "video_url": "https://www.youtube.com/watch?v=good222",
+                "title": "US PropTech Founders Podcast Ep 12 hosted by Rachel Monroe (rachel@proptechdemo.example)",
+                "channel_name": "US PropTech Founders Podcast",
+                "channel_url": "https://www.youtube.com/@proptechfoundersdemo",
+                "published_label": "2 days ago",
+                "published_at": datetime.now(timezone.utc) - timedelta(days=2),
+                "age_days": 2,
+                "subscriber_count": "18.2K",
+                "channel_country_code": "US",
+                "duration_label": "42:10",
+            },
+        ]
+
+    llm_extract_spy = AsyncMock(return_value={})
+    with (
+        patch("app.services.page_extractor.search_youtube_http", side_effect=fake_yt_mixed),
+        patch("app.services.page_extractor.search_itunes_podcasts", new=AsyncMock(return_value=[])),
+        patch("app.services.tavily_search.search_tavily", new=AsyncMock(return_value=[])),
+        patch("app.services.research_workflow.ai_planner.extract_podcast_and_host_entities", new=llm_extract_spy),
+    ):
+        resp = await async_client.post(
+            "/api/v1/agent/start",
+            json={
+                "instruction": "real estate proptech podcast in us",
+                "use_browser": False,
+            },
+        )
+        assert resp.status_code == 200
+        tid = resp.json()["id"]
+        try:
+            leads = []
+            for _ in range(30):
+                st = await async_client.get(f"/api/v1/agent/status?task_id={tid}")
+                leads = st.json()["recent_leads"]
+                if len(leads) >= 1 and any(l.get("lead_stage") not in (None, "Discovered") for l in leads):
+                    break
+                await asyncio.sleep(0.2)
+
+            await asyncio.sleep(0.3)
+            st_final = await async_client.get(f"/api/v1/agent/status?task_id={tid}")
+            leads = st_final.json()["recent_leads"]
+            names = [l["podcast_name"] for l in leads]
+            assert any("US PropTech Founders" in n for n in names)
+            assert all("Random Clips" not in n and "Gameplay" not in n and "Comedy" not in n for n in names)
+            assert llm_extract_spy.call_count == 0
+        finally:
+            await async_client.post(f"/api/v1/agent/stop?task_id={tid}")
