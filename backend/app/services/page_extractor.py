@@ -1472,7 +1472,7 @@ async def fetch_youtube_channel_metrics(
 
             # 2. Fetch /about, feeds/videos.xml, & watch details CONCURRENTLY only for missing fields
             async def _fetch_about():
-                if out["subscriber_count"] and out["channel_country_code"] and (out["emails"] or out["linkedin_urls"]):
+                if out["subscriber_count"] and out["channel_country_code"] and out["emails"] and out["linkedin_urls"]:
                     return None
                 try:
                     r = await client.get(clean_base + "/about")

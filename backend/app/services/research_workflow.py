@@ -688,7 +688,7 @@ class ResearchWorkflowManager:
         if is_stopped():
             return {"post_id": post.id, "podcast_id": initial_podcast.id, "status": "Stopped", "is_new": is_new}
 
-        # Extract podcast & host AI reasoning only when deterministic signals lack a clear host
+        # Extract podcast & host AI reasoning only when deterministic signals lack a clear host (bounded 4.5s)
         det_host = (post_data.get("rss_host_name") or "").strip()
         if not det_host:
             acct_url = (post.posting_account_url or "").lower()
@@ -710,9 +710,15 @@ class ResearchWorkflowManager:
             }
         else:
             comments_text = "\n".join(post_data.get("comments") or [])
-            ai_entities = await ai_planner.extract_podcast_and_host_entities(
-                post.post_caption, post.posting_account, comments_text
-            )
+            try:
+                ai_entities = await asyncio.wait_for(
+                    ai_planner.extract_podcast_and_host_entities(
+                        post.post_caption, post.posting_account, comments_text
+                    ),
+                    timeout=4.5,
+                )
+            except asyncio.TimeoutError:
+                ai_entities = {}
 
         # Stage 3: Original Podcast Discovery + Host Identification (bounded timeout)
         try:
@@ -747,13 +753,16 @@ class ResearchWorkflowManager:
             and (not post.published_at or not (post.raw_metadata or {}).get("subscriber_count") or not post.video_url)
         ):
             try:
-                yt_metrics = await fetch_youtube_channel_metrics(
-                    orig_res.youtube_channel_url,
-                    video_url=post.video_url or (
-                        orig_res.original_podcast_url
-                        if orig_res.original_podcast_url and "watch?v=" in orig_res.original_podcast_url
-                        else None
+                yt_metrics = await asyncio.wait_for(
+                    fetch_youtube_channel_metrics(
+                        orig_res.youtube_channel_url,
+                        video_url=post.video_url or (
+                            orig_res.original_podcast_url
+                            if orig_res.original_podcast_url and "watch?v=" in orig_res.original_podcast_url
+                            else None
+                        ),
                     ),
+                    timeout=5.5,
                 )
                 meta_copy = dict(post.raw_metadata or {})
                 if yt_metrics.get("subscriber_count"):
@@ -907,6 +916,7 @@ class ResearchWorkflowManager:
                     browser=active_b if allow_live_browser else None,
                     allow_live_browser=allow_live_browser,
                     podcast_name=orig_res.podcast_name,
+                    discovered_emails=post_data.get("rss_emails"),
                 ),
                 timeout=4.5,
             )
@@ -977,6 +987,48 @@ class ResearchWorkflowManager:
             contacts_found = []
 
         primary_contact = contacts_found[0] if contacts_found else None
+
+        # If contact discovery revealed a custom-domain email/website and company is still missing, resolve company from that domain
+        if not effective_company_name and (
+            (primary_contact and primary_contact.email)
+            or (primary_contact and primary_contact.official_website)
+        ):
+            extra_emails = [primary_contact.email] if (primary_contact and primary_contact.email) else []
+            extra_urls = [primary_contact.official_website] if (primary_contact and primary_contact.official_website) else []
+            try:
+                backfill_comp = await asyncio.wait_for(
+                    research_host_company(
+                        host_name=host_res.host_name,
+                        host_linkedin_url=comp_res.host_linkedin_url or host_res.host_linkedin_url,
+                        initial_company_name=None,
+                        post_external_urls=extra_urls,
+                        allow_live_browser=False,
+                        podcast_name=orig_res.podcast_name,
+                        discovered_emails=extra_emails,
+                    ),
+                    timeout=3.5,
+                )
+                if backfill_comp.company_name:
+                    effective_company_name = backfill_comp.company_name
+                    comp_res.company_name = backfill_comp.company_name
+                    if backfill_comp.official_website and not comp_res.official_website:
+                        comp_res.official_website = backfill_comp.official_website
+                    if backfill_comp.company_linkedin_url and not comp_res.company_linkedin_url:
+                        comp_res.company_linkedin_url = backfill_comp.company_linkedin_url
+                    if backfill_comp.host_linkedin_url and not comp_res.host_linkedin_url:
+                        comp_res.host_linkedin_url = backfill_comp.host_linkedin_url
+                    company_obj = upsert_company(
+                        db=db,
+                        company_name=effective_company_name,
+                        linkedin_url=comp_res.company_linkedin_url,
+                        website=comp_res.official_website,
+                        location=comp_res.company_location,
+                        agency_id=agency_id,
+                    )
+                    db.commit()
+            except Exception:
+                pass
+
         ver = verify_host_and_contact(
             host_name=host_res.host_name,
             host_linkedin_url=comp_res.host_linkedin_url or host_res.host_linkedin_url,
@@ -1658,6 +1710,8 @@ class ResearchWorkflowManager:
                             lead_email = res.get("email")
                             status_val = res.get("status") or "Processed"
                             if status_val == "Rejected" or (
+                                status_val == "Stopped" and not lead_name and not lead_email
+                            ) or (
                                 res.get("lead_stage") == "Needs Review" and not lead_name and not lead_email
                             ):
                                 if res.get("post_id"):
@@ -1715,6 +1769,28 @@ class ResearchWorkflowManager:
                                 await self.events.publish({"type": "lead_discovered", "task_id": task_id, "channel": channel_name})
                         except Exception as exc:
                             logger.warning("Error processing channel '%s': %s", channel_name, exc)
+                            try:
+                                db_item.rollback()
+                                if target_url:
+                                    from app.db.models import LinkedinPost
+                                    norm_u = canonicalize_url(target_url) or target_url
+                                    lp = db_item.query(LinkedinPost).filter(LinkedinPost.post_url == norm_u).first()
+                                    if lp:
+                                        lk_err = (
+                                            db_item.query(ResearchTaskLead)
+                                            .filter(
+                                                ResearchTaskLead.research_task_id == task_id,
+                                                ResearchTaskLead.linkedin_post_id == lp.id,
+                                                ResearchTaskLead.lead_stage == "Discovered",
+                                            )
+                                            .first()
+                                        )
+                                        if lk_err:
+                                            lk_err.lead_stage = "FilteredOut"
+                                            db_item.commit()
+                                            await self._publish_lead_event("lead_updated", task_id, agency_id, podcast_id=lk_err.podcast_id, lead_stage="FilteredOut")
+                            except Exception:
+                                pass
                             await self._log(
                                 task_id,
                                 "next_channel",

@@ -5,8 +5,10 @@ import re
 from dataclasses import dataclass
 from urllib.parse import quote_plus
 
+import httpx
 from bs4 import BeautifulSoup
 
+from app.config import get_settings
 from app.services.browser_controller import BrowserController
 from app.services.tavily_search import search_tavily
 from app.services.page_extractor import (
@@ -40,6 +42,7 @@ async def research_host_company(
     browser: BrowserController | None = None,
     allow_live_browser: bool = True,
     podcast_name: str | None = None,
+    discovered_emails: list[str] | None = None,
 ) -> HostCompanyResearchResult:
     """Module 6: Verify ONLY the podcast host's profile and associated company.
 
@@ -61,7 +64,63 @@ async def research_host_company(
         official_website = classified["websites"][0]
         evidence_urls.append(official_website)
 
+    # Derive custom domain website directly from YouTube/RSS business emails (never freemail)
+    _FREEMAIL_DOMAINS = {
+        "gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com",
+        "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com", "mail.com",
+    }
+    if not official_website and discovered_emails:
+        for em in discovered_emails:
+            if "@" in str(em):
+                dom = str(em).split("@", 1)[1].strip().lower()
+                if dom and dom not in _FREEMAIL_DOMAINS and "." in dom:
+                    candidate_web = f"https://{dom}"
+                    if is_safe_company_website(candidate_web):
+                        official_website = candidate_web
+                        evidence_urls.append(official_website)
+                        notes_parts.append(f"Derived official website from business email domain: {official_website}")
+                        break
+
     resolved_host_linkedin = canonicalize_url(host_linkedin_url)
+
+    # If website is known (from YouTube links or email domain) and company_name or LinkedIn is missing, fetch homepage metadata directly (0 tokens)
+    if official_website and is_safe_company_website(official_website) and get_settings().environment != "test" and (
+        not company_name or not company_linkedin_url or not resolved_host_linkedin
+    ):
+        try:
+            async with httpx.AsyncClient(timeout=2.5, follow_redirects=True) as client:
+                w_resp = await client.get(official_website)
+                if w_resp.status_code == 200 and w_resp.text:
+                    w_soup = BeautifulSoup(w_resp.text, "lxml")
+                    for a_tag in w_soup.find_all("a", href=True):
+                        cu = canonicalize_url(str(a_tag["href"]))
+                        if not cu:
+                            continue
+                        low_u = cu.lower()
+                        if "linkedin.com/company/" in low_u and not company_linkedin_url:
+                            company_linkedin_url = cu
+                            evidence_urls.append(cu)
+                        elif "linkedin.com/in/" in low_u and not resolved_host_linkedin and host_name:
+                            toks = [t.lower() for t in host_name.split() if len(t) > 2]
+                            if any(t in low_u for t in toks):
+                                resolved_host_linkedin = cu
+                                evidence_urls.append(cu)
+                    if not company_name:
+                        og_site = w_soup.find("meta", attrs={"property": "og:site_name"})
+                        app_name = w_soup.find("meta", attrs={"name": "application-name"})
+                        raw_title = (
+                            (og_site.get("content") if og_site else None)
+                            or (app_name.get("content") if app_name else None)
+                            or (w_soup.title.get_text(" ", strip=True) if w_soup.title else "")
+                        )
+                        if raw_title:
+                            clean_co = re.split(r"\s*[|\-–—:]\s*", raw_title.strip())[0].strip()
+                            if clean_co and 2 <= len(clean_co) <= 60 and "just a moment" not in clean_co.lower():
+                                company_name = clean_co
+                                notes_parts.append(f"Extracted company name '{company_name}' from official website.")
+        except Exception:
+            pass
+
     if resolved_host_linkedin:
         evidence_urls.append(resolved_host_linkedin)
 
