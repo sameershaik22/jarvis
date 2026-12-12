@@ -1,44 +1,79 @@
-# YoursBuddy AI — Jarvis-Like Autonomous Browser Research Agent
+# Jarvis AI — Research and Lead Generation Agent
 
-Browser-based AI research agent for discovering real estate podcasts on LinkedIn, evaluating video quality, identifying podcast hosts (excluding guests), verifying host companies, discovering business contact details (LinkedIn -> YouTube About -> Official Website -> Apollo fallback), storing evidence in Neon PostgreSQL, and exporting formatted Excel/CSV reports.
+Jarvis AI is an AI-assisted research workspace for discovering and qualifying business leads. The project focuses on podcast and creator research, evidence-backed lead qualification, contact discovery, persistent lead storage, and exportable reports.
 
-## Workspace Layout
+## What it is designed to do
+
+- Accept a research brief and target criteria.
+- Discover relevant podcasts, creators, and production businesses.
+- Evaluate channel and publishing activity against qualification criteria.
+- Identify hosts and relevant business contacts rather than treating every guest as a lead.
+- Collect supporting evidence from public sources and record verification notes.
+- Store research results in PostgreSQL.
+- Export structured lead reports in CSV or Excel format.
+
+## Architecture
+
+- **Backend:** FastAPI, Pydantic, SQLAlchemy, and Alembic.
+- **Frontend:** Next.js and TypeScript.
+- **Database:** PostgreSQL, with Neon used for hosted database deployment.
+- **Research integrations:** configured search and video-platform data sources.
+- **Exports:** structured CSV and Excel reports.
+
+The system is intended to run as a shared cloud workspace for the team. Research availability depends on the external API credentials and deployment configuration supplied by the operator.
+
+## Repository layout
 
 ```text
-javis/
-├── .env
+jarvis/
 ├── backend/
-│   ├── alembic/                 # Database migrations (Neon PostgreSQL compatible)
+│   ├── alembic/       # Database migrations
 │   ├── app/
-│   │   ├── api/v1/              # FastAPI REST & SSE endpoints
-│   │   ├── db/                  # SQLAlchemy models & session management
-│   │   ├── schemas/             # Pydantic request/response schemas
-│   │   └── services/            # Playwright browser, OpenAI planner, research modules, Excel/CSV export
-│   └── tests/                   # End-to-end & Playwright tests
-├── frontend/                    # Next.js 15 + TypeScript + Tailwind CSS 8-page dashboard
-└── scripts/                     # Startup helpers
+│   │   ├── api/       # Versioned API and streaming endpoints
+│   │   ├── db/        # Database models and sessions
+│   │   ├── schemas/   # Request and response schemas
+│   │   └── services/  # Research, qualification, and export logic
+│   └── tests/
+└── frontend/          # Next.js application
 ```
 
-## Setup
+## Local development
 
-1. Open `.env` in `javis/` and fill in:
-   - `DATABASE_URL` (your Neon PostgreSQL connection string, e.g. `postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require`)
-   - `OPENAI_API_KEY`
-   - `APOLLO_API_KEY` (optional fallback)
-2. Run database migrations against Neon PostgreSQL:
-   ```powershell
-   cd backend
-   python -m alembic upgrade head
-   ```
-3. Start the FastAPI backend:
-   ```powershell
-   .\scripts\start_backend.ps1
-   ```
-4. Install frontend packages and start the Next.js dashboard:
-   ```powershell
-   cd frontend
-   npm install
-   npm run dev
-   ```
-5. Open `http://localhost:3000`.
+### Backend
 
+Configure the database URL and required research-provider credentials in your local environment. Do not commit `.env` files or API keys.
+
+```bash
+cd backend
+python -m venv .venv
+# Windows: .venv\\Scripts\\activate
+# macOS / Linux: source .venv/bin/activate
+pip install -r requirements.txt
+python -m alembic upgrade head
+uvicorn app.main:app --reload
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000).
+
+## Configuration
+
+Set the database connection string and the API credentials required by the enabled research providers in the deployment environment. Keep secrets in the hosting provider's environment settings or a local, ignored `.env` file.
+
+## Operating principles
+
+- Prefer verifiable business leads over unqualified channel lists.
+- Preserve source evidence and distinguish verified facts from inferred details.
+- Make research criteria configurable rather than hard-coding one industry or niche.
+- Keep partial task results visible and avoid requiring a local browser agent for normal team access.
+
+## Project status
+
+This repository is an actively evolving project. Available integrations and workflow stages depend on the current deployment and configured provider access. Verify the deployed environment before relying on a particular integration or export path.
