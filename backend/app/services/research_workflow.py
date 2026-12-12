@@ -1671,7 +1671,8 @@ class ResearchWorkflowManager:
                             return True
                     return False
 
-                lead_concurrency = 1 if (settings.environment == "test" or "sqlite" in settings.database_url.lower()) else 4
+                from app.db import session as db_session
+                lead_concurrency = 1 if (settings.environment == "test" or db_session.engine.dialect.name == "sqlite") else 4
                 lead_sem = asyncio.Semaphore(lead_concurrency)
 
                 async def _process_one_candidate(candidate: dict[str, Any], seq_num: int) -> None:

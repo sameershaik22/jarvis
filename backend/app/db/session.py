@@ -67,10 +67,15 @@ engine: Engine = build_engine()
 SessionLocal = sessionmaker(
     autocommit=False, autoflush=False, expire_on_commit=False, bind=engine, future=True
 )
+_primary_db_error: str | None = None
 
 
 def reconfigure_engine(database_url: str | None = None) -> Engine:
-    global engine
+    global engine, _primary_db_error
+    if database_url == "":
+        pass
+    else:
+        _primary_db_error = None
     engine = build_engine(database_url)
     SessionLocal.configure(bind=engine)
     return engine
@@ -81,15 +86,37 @@ def init_db(target_engine: Engine | None = None) -> None:
     import app.db.models  # noqa: F401
     import time
 
+    global _primary_db_error
     active_engine = target_engine or engine
+    last_exc: Exception | None = None
     for attempt in range(1, 4):
         try:
             Base.metadata.create_all(bind=active_engine)
             logger.info("Database schema verified successfully on attempt %d", attempt)
             return
         except Exception as exc:
-            logger.warning("Database init attempt %d failed: %s. Retrying in 2s...", attempt, exc)
-            time.sleep(2)
+            last_exc = exc
+            logger.warning("Database init attempt %d failed: %s", attempt, exc)
+            if "exceeded the quota" in str(exc).lower() or "quota" in str(exc).lower():
+                break
+            if attempt < 3:
+                time.sleep(2)
+
+    if target_engine is None and active_engine.dialect.name != "sqlite" and get_settings().environment != "test":
+        _primary_db_error = str(last_exc) if last_exc else "Primary database unavailable"
+        logger.warning(
+            "Primary PostgreSQL unavailable (%s). Falling back to local SQLite so Jarvis stays online.",
+            _primary_db_error,
+        )
+        try:
+            get_settings().ensure_directories()
+            fallback_eng = reconfigure_engine("")
+            Base.metadata.create_all(bind=fallback_eng)
+            logger.info("Local SQLite fallback schema initialized successfully.")
+            return
+        except Exception as fb_exc:
+            logger.error("SQLite fallback init failed: %s", fb_exc)
+
     logger.error("Database init could not complete all tables, proceeding with available schema.")
 
 
@@ -108,14 +135,17 @@ def get_database_status() -> dict[str, Any]:
     provider = "sqlite_local_fallback"
     masked_host = "local_sqlite"
 
-    if is_neon_configured and raw_url:
+    if engine.dialect.name == "sqlite":
+        provider = "sqlite_local_fallback"
+        masked_host = "local_sqlite"
+    elif is_neon_configured and raw_url:
         parsed = urlparse(raw_url.strip())
         hostname = parsed.hostname or "unknown"
         provider = "neon_postgresql" if "neon" in hostname.lower() else "postgresql"
         masked_host = hostname
 
     connected = False
-    error: str | None = None
+    error: str | None = _primary_db_error
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
@@ -128,6 +158,7 @@ def get_database_status() -> dict[str, Any]:
         "provider": provider,
         "host": masked_host,
         "connected": connected,
+        "fallback_active": engine.dialect.name == "sqlite" and is_neon_configured,
         "error": error,
     }
 
