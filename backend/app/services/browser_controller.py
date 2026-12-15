@@ -98,13 +98,13 @@ class BrowserActionResult:
 class BrowserController:
     """Single shared Playwright browser controller for YoursBuddy AI.
 
-    Connects strictly to the user's EXISTING Google Chrome browser via CDP on port 9222.
-    - Uses one shared Playwright CDP connection.
-    - Reuses the existing Chrome window and its tabs.
-    - Opens LinkedIn in a new tab in that existing Chrome window.
-    - Opens YouTube in another new tab in that same Chrome window.
-    - Never silently launches duplicate browsers or creates separate profiles.
-    - If Chrome is not running on port 9222, reports a clear instruction to the user.
+    In normal operation, connects strictly to the user's EXISTING Google Chrome browser via CDP on port 9222.
+    - Uses one shared Playwright CDP connection and reuses the existing Chrome window and tabs.
+    - Opens LinkedIn and YouTube in new tabs in that existing Chrome window.
+    - Never silently launches duplicate browsers or creates separate user profiles.
+    - If Chrome is not running on port 9222, uses the cloud discovery path.
+    - Only in ENVIRONMENT=test, and only with BROWSER_TEST_LAUNCH=true, may it launch a disposable
+      headless Chromium instance for isolated browser integration tests.
     """
 
     def __init__(self) -> None:
