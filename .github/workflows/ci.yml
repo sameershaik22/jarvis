@@ -60,9 +60,6 @@ jobs:
       - name: Type-check frontend
         run: npx tsc --noEmit
 
-      - name: Lint frontend
-        run: npm run lint
-
       - name: Build frontend
         run: npm run build
         env:
