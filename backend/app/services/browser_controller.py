@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -163,6 +164,23 @@ class BrowserController:
 
         # Check if Chrome is listening on port 9222
         if not self._is_cdp_available():
+            settings = get_settings()
+            if settings.environment.lower() == "test" and os.getenv("BROWSER_TEST_LAUNCH", "").lower() == "true":
+                if self._pw is None:
+                    self._pw = sync_playwright().start()
+                self._browser = self._pw.chromium.launch(
+                    headless=headless if headless is not None else settings.browser_headless,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                self._context = self._browser.new_context()
+                self._context.add_init_script(MUTE_AUDIO_SCRIPT)
+                self._page = self._context.new_page()
+                self._mute_page_sync(self._page)
+                self._active = True
+                self._last_url = self._page.url
+                logger.info("Launched isolated headless Chromium for browser tests.")
+                return {"started": True, "url": self._page.url, "channel": "test_local_chromium"}
+
             logger.info("Local Chrome CDP port 9222 not connected; operating in Zero-RAM Cloud Discovery Mode.")
             self._active = False
             return {
