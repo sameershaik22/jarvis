@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -97,13 +98,13 @@ class BrowserActionResult:
 class BrowserController:
     """Single shared Playwright browser controller for YoursBuddy AI.
 
-    Connects strictly to the user's EXISTING Google Chrome browser via CDP on port 9222.
-    - Uses one shared Playwright CDP connection.
-    - Reuses the existing Chrome window and its tabs.
-    - Opens LinkedIn in a new tab in that existing Chrome window.
-    - Opens YouTube in another new tab in that same Chrome window.
-    - Never silently launches duplicate browsers or creates separate profiles.
-    - If Chrome is not running on port 9222, reports a clear instruction to the user.
+    In normal operation, connects strictly to the user's EXISTING Google Chrome browser via CDP on port 9222.
+    - Uses one shared Playwright CDP connection and reuses the existing Chrome window and tabs.
+    - Opens LinkedIn and YouTube in new tabs in that existing Chrome window.
+    - Never silently launches duplicate browsers or creates separate user profiles.
+    - If Chrome is not running on port 9222, uses the cloud discovery path.
+    - Only in ENVIRONMENT=test, and only with BROWSER_TEST_LAUNCH=true, may it launch a disposable
+      headless Chromium instance for isolated browser integration tests.
     """
 
     def __init__(self) -> None:
@@ -163,6 +164,23 @@ class BrowserController:
 
         # Check if Chrome is listening on port 9222
         if not self._is_cdp_available():
+            settings = get_settings()
+            if settings.environment.lower() == "test" and os.getenv("BROWSER_TEST_LAUNCH", "").lower() == "true":
+                if self._pw is None:
+                    self._pw = sync_playwright().start()
+                self._browser = self._pw.chromium.launch(
+                    headless=headless if headless is not None else settings.browser_headless,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                self._context = self._browser.new_context()
+                self._context.add_init_script(MUTE_AUDIO_SCRIPT)
+                self._page = self._context.new_page()
+                self._mute_page_sync(self._page)
+                self._active = True
+                self._last_url = self._page.url
+                logger.info("Launched isolated headless Chromium for browser tests.")
+                return {"started": True, "url": self._page.url, "channel": "test_local_chromium"}
+
             logger.info("Local Chrome CDP port 9222 not connected; operating in Zero-RAM Cloud Discovery Mode.")
             self._active = False
             return {

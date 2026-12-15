@@ -1,5 +1,7 @@
 # Jarvis AI — Research and Lead Generation Agent
 
+[![CI](https://github.com/sameershaik22/jarvis/actions/workflows/ci.yml/badge.svg)](https://github.com/sameershaik22/jarvis/actions/workflows/ci.yml)
+
 Jarvis AI is an AI-assisted research workspace for discovering and qualifying business leads. The project focuses on podcast and creator research, evidence-backed lead qualification, contact discovery, persistent lead storage, and exportable reports.
 
 ## What it is designed to do
