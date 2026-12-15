@@ -8,6 +8,7 @@ import tempfile
 os.environ["ENVIRONMENT"] = "test"
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(tempfile.gettempdir()).resolve().as_posix()}/test_yoursbuddy.sqlite3"
 os.environ["BROWSER_HEADLESS"] = "true"
+os.environ["BROWSER_TEST_LAUNCH"] = "true"
 
 import httpx
 import pytest
