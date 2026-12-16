@@ -80,6 +80,10 @@ Set the database connection string and the API credentials required by the enabl
 
 This repository is an actively evolving project. Available integrations and workflow stages depend on the current deployment and configured provider access. Verify the deployed environment before relying on a particular integration or export path.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for current priorities and potential contributor tasks.
+
 ## Contributing
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request. Use [GitHub Issues](https://github.com/sameershaik22/jarvis/issues) for bug reports and feature requests.
