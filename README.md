@@ -79,3 +79,13 @@ Set the database connection string and the API credentials required by the enabl
 ## Project status
 
 This repository is an actively evolving project. Available integrations and workflow stages depend on the current deployment and configured provider access. Verify the deployed environment before relying on a particular integration or export path.
+
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request. Use [GitHub Issues](https://github.com/sameershaik22/jarvis/issues) for bug reports and feature requests.
+
+Do not include API keys, database credentials, private lead data, or other sensitive information in issues, logs, screenshots, or pull requests. Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+Jarvis AI is licensed under the [MIT License](LICENSE). Third-party dependencies and external services remain subject to their own licenses and terms.
