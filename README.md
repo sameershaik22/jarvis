@@ -2,31 +2,33 @@
 
 [![CI](https://github.com/sameershaik22/jarvis/actions/workflows/ci.yml/badge.svg)](https://github.com/sameershaik22/jarvis/actions/workflows/ci.yml)
 
-Jarvis AI is an AI-assisted research workspace for discovering and qualifying business leads. The project focuses on podcast and creator research, evidence-backed lead qualification, contact discovery, persistent lead storage, and exportable reports.
+Jarvis AI is an AI-assisted research workspace for discovering and qualifying business leads. It focuses on podcast and creator research, evidence-backed lead qualification, contact discovery, persistent lead storage, and exportable reports.
 
-## What it is designed to do
+## Core workflow
 
 - Accept a research brief and target criteria.
 - Discover relevant podcasts, creators, and production businesses.
-- Evaluate channel and publishing activity against qualification criteria.
+- Evaluate publishing activity and business fit against qualification criteria.
 - Identify hosts and relevant business contacts rather than treating every guest as a lead.
-- Collect supporting evidence from public sources and record verification notes.
-- Store research results in PostgreSQL.
+- Capture supporting public-source evidence and verification notes.
+- Persist research tasks and leads in PostgreSQL.
 - Export structured lead reports in CSV or Excel format.
+
+Research coverage depends on configured providers, credentials, and deployment. The project should distinguish verified evidence from inferred or unavailable details.
 
 ## Architecture
 
+- **Frontend:** Next.js and TypeScript workspace.
 - **Backend:** FastAPI, Pydantic, SQLAlchemy, and Alembic.
-- **Frontend:** Next.js and TypeScript.
-- **Database:** PostgreSQL, with Neon used for hosted database deployment.
-- **Research integrations:** configured search and video-platform data sources.
-- **Exports:** structured CSV and Excel reports.
+- **Database:** PostgreSQL; Neon is used for hosted deployment.
+- **Research:** configured search and video-platform data sources.
+- **Exports:** CSV and Excel reports.
 
-The system is intended to run as a shared cloud workspace for the team. Research availability depends on the external API credentials and deployment configuration supplied by the operator.
+The application is designed as a shared cloud workspace. See the current implementation and deployment configuration before assuming a provider or workflow is enabled.
 
 ## Repository layout
 
-```text
+~~~text
 jarvis/
 ├── backend/
 │   ├── alembic/       # Database migrations
@@ -37,48 +39,56 @@ jarvis/
 │   │   └── services/  # Research, qualification, and export logic
 │   └── tests/
 └── frontend/          # Next.js application
-```
+~~~
 
 ## Local development
 
 ### Backend
 
-Configure the database URL and required research-provider credentials in your local environment. Do not commit `.env` files or API keys.
+Use Python 3.12, configure the database URL and any required research-provider credentials locally, and never commit environment files or API keys.
 
-```bash
+~~~bash
 cd backend
 python -m venv .venv
-# Windows: .venv\\Scripts\\activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
 # macOS / Linux: source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python -m alembic upgrade head
-uvicorn app.main:app --reload
-```
+cd ..
+python -m pytest -q
+~~~
 
 ### Frontend
 
-```bash
+Use Node.js 20 and the committed npm lockfile for reproducible installs.
+
+~~~bash
 cd frontend
-npm install
+npm ci
 npm run dev
-```
+~~~
 
-Open [http://localhost:3000](http://localhost:3000).
+Open http://localhost:3000.
 
-## Configuration
+The same static checks used by CI can be run from the frontend directory:
 
-Set the database connection string and the API credentials required by the enabled research providers in the deployment environment. Keep secrets in the hosting provider's environment settings or a local, ignored `.env` file.
+~~~bash
+npx tsc --noEmit
+npm run build
+~~~
 
 ## Operating principles
 
 - Prefer verifiable business leads over unqualified channel lists.
 - Preserve source evidence and distinguish verified facts from inferred details.
 - Make research criteria configurable rather than hard-coding one industry or niche.
-- Keep partial task results visible and avoid requiring a local browser agent for normal team access.
+- Keep partial task results visible.
+- Keep credentials server-side and out of source control.
+- Respect provider terms, privacy requirements, and applicable law when collecting or using public information.
 
 ## Project status
 
-This repository is an actively evolving project. Available integrations and workflow stages depend on the current deployment and configured provider access. Verify the deployed environment before relying on a particular integration or export path.
+Jarvis AI is actively evolving. Provider availability and workflow completeness depend on the current deployment and configured credentials. A successful CI run verifies only the checks in the workflow; it does not certify live provider access or production deployment behavior.
 
 ## Roadmap
 
