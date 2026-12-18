@@ -16,13 +16,29 @@ Jarvis AI is an AI-assisted research workspace for discovering and qualifying bu
 
 ## Architecture
 
-- **Backend:** FastAPI, Pydantic, SQLAlchemy, and Alembic.
-- **Frontend:** Next.js and TypeScript.
-- **Database:** PostgreSQL, with Neon used for hosted database deployment.
-- **Research integrations:** configured search and video-platform data sources.
-- **Exports:** structured CSV and Excel reports.
+```mermaid
+flowchart LR
+    UI["Next.js workspace"] <-->|"API requests and results"| API["FastAPI /api/v1"]
+    API -->|"Start a research task"| Research["Research and qualification"]
+    Research -->|"Record supporting sources"| Evidence["Evidence capture"]
+    Research -->|"Save tasks and leads"| DB[("PostgreSQL")]
+    Evidence -->|"Save evidence records"| DB
+    API -->|"Read saved results and evidence"| DB
+    API -->|"Request a report"| Export["CSV and Excel export"]
+    DB -->|"Read filtered lead rows"| Export
+    Export -->|"Return the report"| API
+```
 
-The system is intended to run as a shared cloud workspace for the team. Research availability depends on the external API credentials and deployment configuration supplied by the operator.
+| Component | What it does |
+| --- | --- |
+| Next.js workspace | Displays the dashboard, research results, and export controls. Its [API client](frontend/src/lib/api.ts) calls the backend. |
+| FastAPI backend | Mounts the [versioned router](backend/app/api/v1/router.py) from the [application entry point](backend/app/main.py). It handles research, evidence, and export requests. |
+| Research and qualification | The [research workflow](backend/app/services/research_workflow.py) starts tasks, evaluates candidates, and stores the resulting leads and assessments. |
+| Evidence capture | [Persistence helpers](backend/app/services/persistence.py) append source URLs and notes. The [research endpoints](backend/app/api/v1/research.py) expose saved evidence separately from the results list. |
+| PostgreSQL | The [SQLAlchemy models](backend/app/db/models.py) define tasks, leads, contacts, evidence, and export records; [Alembic migrations](backend/alembic/) manage schema changes. |
+| CSV and Excel export | The [export routes](backend/app/api/v1/export.py) use the [export service](backend/app/services/export_service.py) to create reports from filtered stored leads. |
+
+The shared workspace uses PostgreSQL (Neon for the hosted deployment). Research provider availability depends on the credentials and deployment configuration supplied by the operator.
 
 ## Repository layout
 
