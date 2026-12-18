@@ -113,7 +113,9 @@ def sanitize_spreadsheet_cell(value: Any) -> Any:
     if isinstance(value, (int, float, bool)):
         return value
     text = str(value)
-    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+    # Spreadsheet applications may ignore leading whitespace before a formula marker.
+    # Prefix the original value (not the stripped candidate) so the exported text is preserved.
+    if text.lstrip()[:1] in ("=", "+", "-", "@"):
         return "'" + text
     return text
 
