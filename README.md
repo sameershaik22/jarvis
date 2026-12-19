@@ -95,3 +95,13 @@ Set the database connection string and the API credentials required by the enabl
 ## Project status
 
 This repository is an actively evolving project. Available integrations and workflow stages depend on the current deployment and configured provider access. Verify the deployed environment before relying on a particular integration or export path.
+
+
+## Architecture
+
+```mermaid
+flowchart LR
+    User["User"] --> Frontend["Frontend (frontend/)"]
+    Frontend --> Backend["Backend API (backend/)"]
+    Backend --> Agent["Jarvis Agent"]
+```
