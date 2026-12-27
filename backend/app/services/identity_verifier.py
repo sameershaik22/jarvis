@@ -52,10 +52,14 @@ def _normalize_domain(value: str | None, *, is_url: bool = False) -> str | None:
 
 
 def _email_domain_matches_site(email: str | None, official_website: str | None) -> bool:
-    if not email or email.count("@") != 1:
+    if not email or email.count("@") != 1 or any(char.isspace() for char in email):
         return False
 
-    email_domain = _normalize_domain(email.rsplit("@", 1)[1])
+    local_part, raw_domain = email.rsplit("@", 1)
+    if not local_part:
+        return False
+
+    email_domain = _normalize_domain(raw_domain)
     site_domain = _normalize_domain(official_website, is_url=True)
     if not email_domain or not site_domain:
         return False
