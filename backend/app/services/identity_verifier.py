@@ -27,6 +27,7 @@ def _normalize_domain(value: str | None, *, is_url: bool = False) -> str | None:
         parsed = urlparse(candidate if "://" in candidate else f"//{candidate}")
         try:
             candidate = parsed.hostname or ""
+            _ = parsed.port  # Force validation of an explicitly supplied port.
         except ValueError:
             return None
     else:
