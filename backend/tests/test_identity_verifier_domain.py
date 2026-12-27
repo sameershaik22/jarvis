@@ -98,3 +98,20 @@ def test_generic_channel_inquiry_remains_unverified_even_when_domain_matches():
 
     assert result.identity_status == "Verified"
     assert result.contact_status == "Unverified"
+
+
+
+@pytest.mark.parametrize(
+    "website",
+    [
+        "ftp://example.com",
+        "javascript://example.com",
+        "https://attacker@example.com",
+        "https://user:password@example.com",
+    ],
+)
+def test_non_web_or_userinfo_website_urls_cannot_verify_email(website):
+    result = _verify("alex@example.com", website)
+
+    assert result.contact_status == "Unverified"
+    assert "email domain matches official website" not in result.notes
