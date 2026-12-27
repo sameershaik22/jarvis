@@ -24,8 +24,15 @@ def _normalize_domain(value: str | None, *, is_url: bool = False) -> str | None:
 
     if is_url:
         # urlparse treats a bare domain as a path; accept both URL and bare-domain inputs.
-        parsed = urlparse(candidate if "://" in candidate else f"//{candidate}")
+        has_explicit_scheme = "://" in candidate
+        parsed = urlparse(candidate if has_explicit_scheme else f"//{candidate}")
         try:
+            # Only ordinary web URLs are valid evidence for an official website.
+            if has_explicit_scheme and parsed.scheme.lower() not in {"http", "https"}:
+                return None
+            # Reject user-info URLs such as https://attacker@trusted.example.
+            if parsed.username is not None or parsed.password is not None:
+                return None
             candidate = parsed.hostname or ""
             _ = parsed.port  # Force validation of an explicitly supplied port.
         except ValueError:
