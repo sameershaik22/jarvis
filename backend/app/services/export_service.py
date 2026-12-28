@@ -295,7 +295,10 @@ def generate_excel_export(
     if not kw_target and f.get("research_task_id"):
         try:
             from app.db.models import ResearchTask
-            t = db.query(ResearchTask).filter(ResearchTask.id == int(f["research_task_id"])).first()
+            t = db.query(ResearchTask).filter(
+                ResearchTask.id == int(f["research_task_id"]),
+                ResearchTask.agency_id == agency_id,
+            ).first()
             if t and t.search_keyword:
                 kw_target = t.search_keyword
         except Exception:
@@ -361,7 +364,10 @@ def generate_csv_export(
     if not kw_target and f.get("research_task_id"):
         try:
             from app.db.models import ResearchTask
-            t = db.query(ResearchTask).filter(ResearchTask.id == int(f["research_task_id"])).first()
+            t = db.query(ResearchTask).filter(
+                ResearchTask.id == int(f["research_task_id"]),
+                ResearchTask.agency_id == agency_id,
+            ).first()
             if t and t.search_keyword:
                 kw_target = t.search_keyword
         except Exception:
