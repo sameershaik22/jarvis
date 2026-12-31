@@ -35,3 +35,10 @@ def test_export_filename_lookup_scopes_task_to_agency(monkeypatch, tmp_path, exp
     assert log.filename.startswith("Jarvis_Owned_Topic_Leads_" if owned else "Jarvis_Podcast_Host_Research_")
     assert log.filename.endswith("." + extension)
     assert (tmp_path / log.filename).is_file()
+    assert log.agency_id == "agency-a"
+    assert log.export_format == extension
+    assert log.record_count == 0
+    assert log.status == "completed"
+    db.add.assert_called_once_with(log)
+    db.commit.assert_called_once()
+    db.refresh.assert_called_once_with(log)
